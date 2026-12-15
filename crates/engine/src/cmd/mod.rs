@@ -25,6 +25,7 @@ pub mod cull;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
+pub mod detector;
 pub(crate) mod develop;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod device_sync;
@@ -322,6 +323,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(detector::specs());
         v.extend(cable::specs());
         v.extend(library::specs());
         v.extend(alternatives::specs());

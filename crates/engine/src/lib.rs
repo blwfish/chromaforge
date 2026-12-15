@@ -2616,7 +2616,8 @@ impl Session {
                 };
             // (a ranked view, `detector.show`, is the filter's list in its own order: worked out whole as well)
             let ranked = self.filter.ordered_only && !self.filter.only.is_empty();
-            let whole = own_order || self.filter.semantic.is_some() || ranked || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            let whole =
+                own_order || self.filter.semantic.is_some() || ranked || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog);

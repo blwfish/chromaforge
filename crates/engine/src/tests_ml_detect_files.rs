@@ -237,7 +237,7 @@ fn a_planted_symlink_is_not_followed_on_read_or_overwritten_on_write() {
 
 // ----- the write protocol
 
-fn no_injection() -> Inject {
+fn no_injection() -> Option<WriteStep> {
     None
 }
 
@@ -419,11 +419,11 @@ fn files_move_to_trash_beside_them_with_a_free_numbered_name() {
     assert_eq!(std::fs::read(&moved[0].1).unwrap(), b"D2");
     // moving a second file of the same name at the same instant counts up
     write(&f.det, b"D3");
-    let again = move_to_trash(&[f.det.clone()], "20261215T120000000").unwrap();
+    let again = move_to_trash(std::slice::from_ref(&f.det), "20261215T120000000").unwrap();
     assert_ne!(again[0].1, moved[0].1);
     assert_eq!(std::fs::read(&moved[0].1).unwrap(), b"D2", "nothing replaced");
     // a missing file is skipped, not an error
-    assert_eq!(move_to_trash(&[f.det.clone()], "x").unwrap().len(), 0);
+    assert_eq!(move_to_trash(std::slice::from_ref(&f.det), "x").unwrap().len(), 0);
 }
 
 #[test]

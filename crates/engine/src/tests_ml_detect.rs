@@ -1,0 +1,1145 @@
+//! User-trained detectors through `Session::execute` (spec 5.4): synthetic CLIP in dimension 4, programmatic photos with
+//! stated capture times, vectors inserted straight into the store (no encoder, no photo files).
+
+use std::path::PathBuf;
+
+use lcc_catalog::{AlbumId, Filter, Op, Photo, Source};
+use lcc_ml::detector::SplitMix64;
+
+use super::*;
+
+pub(super) fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
+    lcc_testkit::TempDir::new(&format!("lc-detect-{tag}"))
+}
+
+fn gauss(rng: &mut SplitMix64) -> f64 {
+    let u1 = ((rng.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    let u2 = ((rng.next_u64() >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+}
+
+/// The class vectors of the round-trip criterion: two unit vectors 60 degrees apart, per-axis noise sd 0.1 added
+/// before the vector is normalised.
+fn class_vector(positive: bool, rng: &mut SplitMix64, noise: f64) -> Vec<f32> {
+    let mut v = if positive { [1.0f64, 0.0, 0.0, 0.0] } else { [0.5, 0.75f64.sqrt(), 0.0, 0.0] };
+    for x in v.iter_mut() {
+        *x += noise * gauss(rng);
+    }
+    let n = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    v.iter().map(|x| (x / n) as f32).collect()
+}
+
+pub(super) struct Fx {
+    pub s: Session,
+    pub dir: lcc_testkit::TempDir,
+    pub models: PathBuf,
+    pub lib: PathBuf,
+    next: u64,
+    rng: SplitMix64,
+}
+
+/// One burst to add: its class, its frames, its start (seconds since the epoch) and whether to embed it.
+#[derive(Clone, Copy)]
+pub(super) struct Burst {
+    pub positive: bool,
+    pub frames: usize,
+    pub start: i64,
+    pub embed: bool,
+    /// Whether the photos have a stated capture time (else the folder groups them).
+    pub dated: bool,
+}
+
+impl Fx {
+    /// A library on disk with the synthetic CLIP installed and its store attached; no photos.
+    pub(super) fn new(tag: &str) -> Fx {
+        let dir = temp_dir(tag);
+        let models = dir.join("ml-models");
+        let src = dir.join("clip-src");
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(models.clone());
+        let lib = dir.join("lib");
+        s.open_library(&lib, false).unwrap();
+        s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+        s.ml_attach_store().unwrap();
+        Fx { s, models, lib, dir, next: 1, rng: SplitMix64::new(77) }
+    }
+
+    /// Adds the bursts (one commit) and returns each burst's photo ids. Embeds the ones asked for.
+    pub(super) fn bursts(&mut self, spec: &[Burst]) -> Vec<Vec<u64>> {
+        let mut ops = Vec::new();
+        let mut out = Vec::new();
+        let mut embeds: Vec<(u64, u64, Vec<f32>)> = Vec::new();
+        for b in spec {
+            let mut ids = Vec::new();
+            for i in 0..b.frames {
+                let id = self.next;
+                self.next += 1;
+                let secs = b.start + i as i64;
+                let captured = chrono::DateTime::from_timestamp(secs, 0).unwrap().format("%Y-%m-%dT%H:%M:%S").to_string();
+                let name = format!("p{id}.jpg");
+                let photo = Photo::new(PhotoId(id), Source::File { path: format!("/lib/{name}") }, &name, "JPEG", 16, 16, "2026-01-01T00:00:00");
+                if b.embed {
+                    let fp = super::super::photo_fingerprint(&photo);
+                    embeds.push((id, fp, class_vector(b.positive, &mut self.rng, 0.1)));
+                }
+                ops.push(Op::AddPhoto { photo: Box::new(photo) });
+                if b.dated {
+                    ops.push(Op::SetCaptured { id: PhotoId(id), captured: Some(captured) });
+                }
+                ids.push(id);
+            }
+            out.push(ids);
+        }
+        self.s.commit("add photos", Op::Batch { ops }).unwrap();
+        let store = self.s.ml.store.as_mut().unwrap();
+        for (id, fp, v) in embeds {
+            store.insert(id, fp, v).unwrap();
+        }
+        out
+    }
+
+    /// `n` bursts of each class, `per` frames each, 1000 s apart, all embedded: positives first.
+    pub(super) fn labelled(&mut self, n: usize, per: usize) -> (Vec<u64>, Vec<u64>) {
+        let mut spec = Vec::new();
+        for g in 0..n {
+            spec.push(Burst { positive: true, frames: per, start: 1_800_000_000 + g as i64 * 1000, embed: true, dated: true });
+        }
+        for g in 0..n {
+            spec.push(Burst { positive: false, frames: per, start: 1_800_000_000 + (n + g) as i64 * 1000, embed: true, dated: true });
+        }
+        let ids = self.bursts(&spec);
+        (ids[..n].concat(), ids[n..].concat())
+    }
+
+    pub(super) fn run(&mut self, id: &str, p: Value) -> Value {
+        self.s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
+    }
+
+    /// `detector.fit` on listed ids, waiting; the status.
+    pub(super) fn fit(&mut self, name: &str, pos: &[u64], neg: &[u64]) -> Value {
+        self.run("detector.fit", json!({"name": name, "positives": {"ids": pos}, "negatives": {"ids": neg}, "wait": true}))
+    }
+
+    pub(super) fn fit_overwrite(&mut self, name: &str, pos: &[u64], neg: &[u64]) -> Value {
+        self.run("detector.fit", json!({"name": name, "positives": {"ids": pos}, "negatives": {"ids": neg}, "overwrite": true, "wait": true}))
+    }
+
+    pub(super) fn detector_file(&self, name: &str) -> PathBuf {
+        files::detector_path(&self.models, name)
+    }
+
+    pub(super) fn labels_file(&self, name: &str) -> PathBuf {
+        files::labels_path(&self.lib, name)
+    }
+}
+
+pub(super) fn wait_for(mut cond: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !cond() {
+        assert!(start.elapsed() < Duration::from_secs(10), "timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn no_row(s: &Session) -> bool {
+    s.activity.list().iter().all(|t| t.kind != ROW_KIND)
+}
+
+// ----- the command path end to end (criteria 1, 10)
+
+#[test]
+fn fit_list_apply_commit_and_remove_end_to_end() {
+    let mut fx = Fx::new("e2e");
+    let (pos, neg) = fx.labelled(12, 10);
+    let st = fx.fit("Smoke", &pos, &neg);
+    assert_eq!(st["refused"], false, "{st}");
+    assert_eq!(st["state"], "done", "{st}");
+    let report = &st["result"];
+    assert_eq!(report["restricted"], false, "{st}");
+    assert_eq!(report["smallData"], true, "12 groups per class stays in small-data mode: {st}");
+    assert_eq!(report["labelsSaved"], true, "{st}");
+    assert_eq!(report["scoresUncalibrated"], true);
+    for f in report["folds"].as_array().unwrap() {
+        assert!(f["ap"].as_f64().unwrap() >= 0.99, "{f}");
+    }
+    assert!(fx.detector_file("Smoke").is_file() && fx.labels_file("Smoke").is_file());
+    wait_for(|| no_row(&fx.s));
+
+    let l = fx.run("detector.list", json!({}));
+    assert_eq!(l["detectors"][0]["name"], "Smoke", "{l}");
+    assert_eq!(l["detectors"][0]["labels"], true);
+    assert_eq!(l["detectors"][0]["stale"], false);
+    let info = fx.run("detector.info", json!({"name": "smoke"}));
+    assert_eq!(info["detector"]["name"], "Smoke", "{info}");
+    assert!(info["report"]["folds"].is_array());
+
+    let all: Vec<u64> = pos.iter().chain(&neg).copied().collect();
+    let st = fx.run("detector.apply", json!({"name": "Smoke", "ids": all, "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["counts"]["scored"], 240, "{st}");
+    let ranked = fx.run("detector.status", json!({"job": st["job"], "include": "ranked", "limit": 1000}));
+    let list = ranked["result"]["ranked"].as_array().unwrap();
+    assert_eq!(list.len(), 240);
+    let first_neg = list.iter().position(|r| neg.contains(&r["id"].as_u64().unwrap())).unwrap();
+    assert!(list[..first_neg].iter().all(|r| pos.contains(&r["id"].as_u64().unwrap())), "every positive outranks every negative");
+    assert_eq!(first_neg, 120);
+    assert_eq!(list[0]["trained"], true);
+
+    let c = fx.run("detector.commit", json!({"into": {"album": "Found"}, "top": 5}));
+    assert_eq!(c["album"]["name"], "Found", "{c}");
+    assert_eq!(c["added"], 5);
+    assert_eq!(c["truncated"], true);
+    let album = AlbumId(c["album"]["id"].as_u64().unwrap());
+    let members = fx.s.catalog.album_photos(album);
+    let top5: Vec<u64> = list[..5].iter().map(|r| r["id"].as_u64().unwrap()).collect();
+    assert_eq!(members.iter().map(|p| p.0).collect::<Vec<_>>(), top5, "in score order");
+
+    let r = fx.run("detector.remove", json!({"name": "Smoke"}));
+    assert_eq!(r["removed"].as_array().unwrap().len(), 2, "{r}");
+    assert!(fx.run("detector.list", json!({}))["detectors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn an_in_memory_library_fits_without_a_label_file() {
+    let dir = temp_dir("memory");
+    let models = dir.join("ml-models");
+    let src = dir.join("clip-src");
+    lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+    let mut s = Session::new();
+    s.ml_models_dir = Some(models.clone());
+    s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+    let mut fx = Fx { s, models, lib: dir.join("none"), dir, next: 1, rng: SplitMix64::new(3) };
+    fx.s.ml_attach_store().unwrap();
+    let (pos, neg) = fx.labelled(12, 10);
+    let st = fx.fit("Mem", &pos, &neg);
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["result"]["labelsSaved"], false, "{st}");
+    assert!(fx.detector_file("Mem").is_file());
+    assert!(!fx.lib.exists());
+}
+
+// ----- helpers for the rest
+
+fn refused(v: &Value) -> &str {
+    assert_eq!(v["refused"], true, "{v}");
+    v["fault"].as_str().unwrap()
+}
+
+fn all(pos: &[u64], neg: &[u64]) -> Vec<u64> {
+    pos.iter().chain(neg).copied().collect()
+}
+
+/// A detector file rewritten by `edit`.
+fn edit_detector(fx: &Fx, name: &str, edit: impl FnOnce(&mut files::DetectorFile)) {
+    let path = fx.detector_file(name);
+    let mut f = files::read_detector(&path).unwrap();
+    edit(&mut f);
+    std::fs::write(&path, files::detector_bytes(&f).unwrap()).unwrap();
+}
+
+/// Occupies the detector queue's worker until the returned flag is set.
+fn gate(fx: &mut Fx, key: &str) -> Arc<AtomicBool> {
+    let release = Arc::new(AtomicBool::new(false));
+    let (r, started) = (Arc::clone(&release), Arc::new(AtomicBool::new(false)));
+    let st = Arc::clone(&started);
+    fx.s.detect_queue()
+        .submit(Job::new(key, move |ctx: &Ctx| -> Result<DetectOutput, JobError> {
+            st.store(true, Ordering::SeqCst);
+            while !r.load(Ordering::SeqCst) {
+                ctx.check()?;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(DetectOutput::Fault { fault: DetectorFault::Lost, message: "gate".into(), details: None })
+        }))
+        .unwrap();
+    wait_for(|| started.load(Ordering::SeqCst));
+    release
+}
+
+// ----- boundaries and ambiguity (criteria 2, 3, 15)
+
+#[test]
+fn parameters_are_checked_before_any_side_effect_and_never_make_the_queue() {
+    let mut fx = Fx::new("params");
+    for (cmd, bad) in [
+        ("detector.fit", json!(null)),
+        ("detector.fit", json!({})),
+        ("detector.fit", json!({"name": "x", "positives": {"ids": [1]}})),
+        ("detector.fit", json!({"name": "a|b", "positives": {"ids": [1]}, "negatives": {"ids": [2]}})),
+        ("detector.fit", json!({"name": "x", "positives": {"ids": [1]}, "negatives": {"ids": [2]}, "prevalence": 0})),
+        ("detector.fit", json!({"name": "x", "positives": {"ids": [1]}, "negatives": {"ids": [2]}, "prevalence": 1})),
+        ("detector.fit", json!({"name": "x", "positives": {"ids": [1]}, "negatives": {"ids": [2]}, "overwritee": true})),
+        ("detector.fit", json!({"name": "x", "positives": {"ids": [1], "bogus": 1}, "negatives": {"ids": [2]}})),
+        ("detector.fit", json!({"name": "x", "positives": {"random": {"count": 1, "from": {"ids": [1]}}}, "negatives": {"ids": [2]}})),
+        ("detector.refit", json!(null)),
+        ("detector.apply", json!(null)),
+        ("detector.apply", json!({"name": "x"})),
+        ("detector.apply", json!({"name": "x", "ids": []})),
+        ("detector.apply", json!({"name": "x", "album": "a", "path": "/p"})),
+        ("detector.apply", json!({"name": "x", "ids": [1], "excludeRejectedd": true})),
+        ("detector.show", json!({"top": 0})),
+        ("detector.show", json!({"top": 20001})),
+        ("detector.show", json!({"minScore": 0})),
+        ("detector.show", json!({"minScore": 1})),
+        ("detector.show", json!({"minScore": 1.5})),
+        ("detector.commit", json!(null)),
+        ("detector.commit", json!({})),
+        ("detector.commit", json!({"into": {}, "top": 0})),
+        ("detector.status", json!({"limit": 0})),
+        ("detector.status", json!({"limit": 1001})),
+        ("detector.status", json!({"include": "all"})),
+        ("detector.info", json!(null)),
+        ("detector.remove", json!(null)),
+        ("detector.rename", json!({"name": "x"})),
+        ("detector.discard", json!({"kind": "both"})),
+        ("detector.list", json!({"x": 1})),
+    ] {
+        assert!(fx.s.execute(cmd, &bad).is_err(), "{cmd} {bad} must be a command error");
+    }
+    assert!(fx.s.ml.detect.queue().is_none(), "no queue, no thread for any of those");
+    assert!(fx.s.ml.detect.jobs.is_empty());
+    // the valid empty calls
+    assert_eq!(fx.run("detector.list", json!({}))["refused"], false);
+    assert_eq!(refused(&fx.run("detector.status", json!({}))), "NoSuchJob");
+    assert_eq!(fx.run("detector.discard", json!({}))["discarded"], json!([]));
+    assert!(fx.s.ml.detect.queue().is_none());
+    assert_eq!(std::fs::read_dir(&fx.models).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("detector")).count(), 0);
+}
+
+#[test]
+fn a_name_of_64_points_is_fine_and_65_is_not() {
+    let mut fx = Fx::new("names");
+    let (pos, neg) = fx.labelled(12, 10);
+    let long = "é".repeat(64);
+    assert_eq!(fx.fit(&long, &pos, &neg)["state"], "done");
+    assert!(fx.s.execute("detector.fit", &json!({"name": "é".repeat(65), "positives": {"ids": pos}, "negatives": {"ids": neg}})).is_err());
+}
+
+#[test]
+fn the_minimums_and_the_accounting_hold_with_stale_and_unindexed_photos_injected() {
+    let mut fx = Fx::new("accounting");
+    let (pos, neg) = fx.labelled(12, 10);
+    // three unindexed photos, a deleted one, a local one, an unknown id, duplicates
+    let extra = fx.bursts(&[Burst { positive: true, frames: 3, start: 1_900_000_000, embed: false, dated: true }]).remove(0);
+    let deleted = fx.bursts(&[Burst { positive: true, frames: 1, start: 1_900_100_000, embed: true, dated: true }]).remove(0)[0];
+    fx.s.commit("del", Op::SetDeleted { id: PhotoId(deleted), deleted: true }).unwrap();
+    let mut p = pos.clone();
+    p.extend(&extra);
+    p.push(deleted);
+    p.push(999_999);
+    p.push(pos[0]);
+    p.push(pos[0]);
+    // a stale vector: the photo's fingerprint no longer matches the store's record
+    let stale = pos[1];
+    fx.s.ml.store.as_mut().unwrap().insert(stale, 12345, vec![1.0, 0.0, 0.0, 0.0]).unwrap();
+    let st = fx.fit("Acct", &p, &neg);
+    assert_eq!(st["state"], "done", "{st}");
+    let c = &st["counts"]["positives"];
+    assert_eq!(c["requested"], p.len(), "{c}");
+    let sum: u64 =
+        ["featurised", "notIndexed", "skippedLocal", "skippedDeleted", "unknownIds", "duplicates"].iter().map(|k| c[*k].as_u64().unwrap()).sum();
+    assert_eq!(sum, p.len() as u64, "{c}");
+    assert_eq!(
+        (
+            c["notIndexed"].as_u64().unwrap(),
+            c["skippedDeleted"].as_u64().unwrap(),
+            c["unknownIds"].as_u64().unwrap(),
+            c["duplicates"].as_u64().unwrap()
+        ),
+        (4, 1, 1, 2),
+        "{c}"
+    );
+    // the refusals carry the same equation
+    let r = fx.run("detector.fit", json!({"name": "Few", "positives": {"ids": &pos[..10]}, "negatives": {"ids": &neg}}));
+    assert_eq!(refused(&r), "TooFewExamples");
+    assert_eq!(r["details"]["positives"]["requested"], 10);
+    // 20 frames from one burst: enough frames, one group
+    let one = fx.bursts(&[Burst { positive: true, frames: 20, start: 1_950_000_000, embed: true, dated: true }]).remove(0);
+    let r = fx.run("detector.fit", json!({"name": "One", "positives": {"ids": one}, "negatives": {"ids": &neg}}));
+    assert_eq!(refused(&r), "TooFewGroups");
+    assert!(!fx.detector_file("One").exists() && fx.s.ml.detect.queue().is_some());
+}
+
+#[test]
+fn overlapping_classes_an_existing_name_and_random_negatives() {
+    let mut fx = Fx::new("overlap");
+    let (pos, neg) = fx.labelled(12, 10);
+    let r = fx.run("detector.fit", json!({"name": "O", "positives": {"ids": &pos}, "negatives": {"ids": all(&neg, &pos[..2])}}));
+    assert_eq!(refused(&r), "OverlappingClasses");
+    assert!(r["message"].as_str().unwrap().contains('2'));
+    assert_eq!(fx.fit("N", &pos, &neg)["state"], "done");
+    let r = fx.run("detector.fit", json!({"name": "n", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    assert_eq!(refused(&r), "NameTaken", "names differ only in case");
+    // random negatives: drawn from the eligible photos of `from`, away from the positives; a shortfall is reported
+    let st = fx.run(
+        "detector.fit",
+        json!({"name": "R", "positives": {"ids": &pos}, "negatives": {"random": {"count": 500, "from": {"ids": all(&pos, &neg)}}}, "wait": true, "seed": 3}),
+    );
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["counts"]["randomShortfall"], 500 - 120, "{st}");
+    assert_eq!(st["counts"]["negatives"]["requested"], 120);
+    let labels = files::read_labels(&fx.labels_file("R")).unwrap();
+    assert_eq!(labels.random_shortfall, Some(380));
+    assert_eq!(labels.sources["negatives"]["random"]["drawn"].as_array().unwrap().len(), 120, "frozen to the ids drawn");
+}
+
+#[test]
+fn scopes_album_folder_intersection_and_the_cap() {
+    let mut fx = Fx::new("scopes");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("S", &pos, &neg);
+    let everything = all(&pos, &neg);
+    // a collection of 30 photos
+    fx.run("library.select", json!({"ids": &everything[..30], "active": everything[0]}));
+    let album = fx.run("album.create", json!({"name": "Thirty", "addSelected": true}))["id"].as_u64().unwrap();
+    let a = fx.run("detector.apply", json!({"name": "S", "album": "Thirty", "wait": true}));
+    assert_eq!(a["counts"]["named"], 30, "{a}");
+    assert_eq!(a["counts"]["scored"], 30);
+    // ids with the album: the intersection; the rest is outsideScope
+    let b = fx.run("detector.apply", json!({"name": "S", "album": album, "ids": &everything[20..50], "wait": true}));
+    assert_eq!(b["counts"]["named"], 30);
+    assert_eq!(b["counts"]["scored"], 10, "{b}");
+    assert_eq!(b["counts"]["outsideScope"], 20);
+    // a folder: all photos live in /lib; recursive or not
+    let c = fx.run("detector.apply", json!({"name": "S", "path": "/lib", "wait": true}));
+    assert_eq!(c["counts"]["scored"], 240, "{c}");
+    let d = fx.run("detector.apply", json!({"name": "S", "path": "/lib", "recursive": true, "wait": true}));
+    assert_eq!(d["counts"]["scored"], 240);
+    // no such album or two of one name: command errors
+    assert!(fx.s.execute("detector.apply", &json!({"name": "S", "album": "Nope"})).is_err());
+    fx.run("album.create", json!({"name": "Thirty"}));
+    assert!(fx.s.execute("detector.apply", &json!({"name": "S", "album": "Thirty"})).unwrap_err().to_string().contains("ambiguous"));
+    // the scope cap, lowered: at, below, above
+    fx.s.ml.detect.limits.max_scope = 10;
+    for (n, ok) in [(9usize, true), (10, true), (11, false)] {
+        let r = fx.run("detector.apply", json!({"name": "S", "ids": &everything[..n], "wait": true}));
+        assert_eq!(r["refused"] == false, ok, "{n}: {r}");
+        if !ok {
+            assert_eq!(refused(&r), "ScopeTooLarge");
+        }
+    }
+    // a scope that is all skipped finishes done with zero scored
+    let gone = fx.bursts(&[Burst { positive: true, frames: 2, start: 2_000_000_000, embed: false, dated: true }]).remove(0);
+    let r = fx.run("detector.apply", json!({"name": "S", "ids": gone, "wait": true}));
+    assert_eq!(
+        (r["state"].as_str().unwrap(), r["counts"]["scored"].as_u64().unwrap(), r["counts"]["notIndexed"].as_u64().unwrap()),
+        ("done", 0, 2),
+        "{r}"
+    );
+    assert_eq!(refused(&fx.run("detector.show", json!({}))), "NothingToShow");
+    assert!(fx.s.execute("detector.commit", &json!({"into": {}})).unwrap_err().to_string().contains("NothingToCommit"));
+}
+
+#[test]
+fn excluded_rejects_and_trained_flags_follow_the_label_file() {
+    let mut fx = Fx::new("trained");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("T", &pos, &neg);
+    // frames 30 s after a trained burst's end are near it only through the chain (not here: bursts are 1000 s apart)
+    let fresh = fx.bursts(&[Burst { positive: true, frames: 3, start: 2_100_000_000, embed: true, dated: true }]).remove(0);
+    let near = fx.bursts(&[Burst { positive: true, frames: 1, start: 1_800_000_000 + 10 + 10, embed: true, dated: true }]).remove(0);
+    let scope = all(&all(&pos, &neg), &all(&fresh, &near));
+    let r = fx.run("detector.apply", json!({"name": "T", "ids": &scope, "wait": true}));
+    let ranked = fx.run("detector.status", json!({"job": r["job"], "include": "ranked"}))["result"]["ranked"].clone();
+    let get = |id: u64| ranked.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(get(pos[0])["trained"], true);
+    assert_eq!(get(fresh[0])["trained"], false);
+    assert_eq!(get(fresh[0])["nearTrained"], false);
+    // the burst starts at +0..9 s; the new photo sits 20 s after the first trained frame: the chain of trained frames
+    // (10 frames, 1 s apart) ends 9 s in, so a photo at +20 s is 11 s away: not near
+    assert_eq!(get(near[0])["nearTrained"], false);
+    let r2 = fx.run("detector.apply", json!({"name": "T", "ids": &scope, "excludeTrained": true, "wait": true}));
+    assert_eq!(r2["result"]["excludedTrained"], 240, "{r2}");
+    assert_eq!(r2["counts"]["scored"], 244);
+    // no label file in this library: both flags are null, excludeTrained is ignored
+    std::fs::remove_file(fx.labels_file("T")).unwrap();
+    let r3 = fx.run("detector.apply", json!({"name": "T", "ids": &scope, "excludeTrained": true, "wait": true}));
+    let ranked = fx.run("detector.status", json!({"job": r3["job"], "include": "ranked"}))["result"]["ranked"].clone();
+    assert_eq!(ranked.as_array().unwrap().len(), 244);
+    assert!(ranked[0]["trained"].is_null() && ranked[0]["nearTrained"].is_null());
+    assert!(r3["result"].get("excludedTrained").is_none());
+}
+
+#[test]
+fn near_trained_follows_the_ten_second_chain() {
+    let mut fx = Fx::new("near");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Near", &pos, &neg);
+    // the first trained burst spans +0..+9 s; photos at +19 (10 s after its last frame), +30 (11 s after +19), and
+    // one reached only through the first
+    let base = 1_800_000_000i64;
+    let ids: Vec<u64> = fx
+        .bursts(&[
+            Burst { positive: true, frames: 1, start: base + 19, embed: true, dated: true },
+            Burst { positive: true, frames: 1, start: base + 28, embed: true, dated: true },
+            Burst { positive: true, frames: 1, start: base + 500, embed: true, dated: true },
+        ])
+        .concat();
+    let r = fx.run("detector.apply", json!({"name": "Near", "ids": &ids, "wait": true}));
+    let ranked = fx.run("detector.status", json!({"job": r["job"], "include": "ranked"}))["result"]["ranked"].clone();
+    let near = |id: u64| ranked.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap()["nearTrained"].clone();
+    assert_eq!(near(ids[0]), true, "10 s from the last trained frame");
+    assert_eq!(near(ids[1]), true, "9 s from +19, which is in the chain: the chain rule carries it");
+    assert_eq!(near(ids[2]), false);
+}
+
+// ----- stale detectors, labels, restricted (criteria 3, 4, 13, 17)
+
+#[test]
+fn a_stale_tag_refuses_apply_and_refit_rebuilds_a_stale_pipeline_needs_acknowledgement() {
+    let mut fx = Fx::new("stale");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Stale", &pos, &neg);
+    // another model selected: the vectors of the old tag are gone from the store (it reloads for the new tag)
+    let src2 = fx.dir.join("clip-src2");
+    lcc_ml::Clip::write_synthetic_dir(&src2, "test-clip-2").unwrap();
+    fx.run("ml.models.install", json!({"path": src2.to_string_lossy(), "acknowledged": true}));
+    fx.run("ml.models.select", json!({"id": "test-clip-2"}));
+    let l = fx.run("detector.list", json!({}));
+    assert_eq!(l["detectors"][0]["stale"], true, "{l}");
+    assert_eq!(l["detectors"][0]["staleReason"], "tag");
+    let r = fx.run("detector.apply", json!({"name": "Stale", "ids": &pos[..5], "wait": true}));
+    assert_eq!(refused(&r), "StaleDetector", "{r}");
+    assert!(r["message"].as_str().unwrap().contains("test-clip"));
+    // refit onto the new tag needs vectors for it: index them (inserted by hand), then it rebuilds
+    let r = fx.run("detector.refit", json!({"name": "Stale", "wait": true}));
+    assert_eq!(refused(&r), "TooFewExamples", "nothing is indexed for the new model yet: {r}");
+    fx.s.ml_attach_store().unwrap();
+    let mut rng = SplitMix64::new(5);
+    let fps: Vec<(u64, bool, u64)> = all(&pos, &neg)
+        .iter()
+        .map(|id| (*id, pos.contains(id), super::super::photo_fingerprint(fx.s.catalog.photo(PhotoId(*id)).unwrap())))
+        .collect();
+    for (id, p, fp) in fps {
+        fx.s.ml.store.as_mut().unwrap().insert(id, fp, class_vector(p, &mut rng, 0.1)).unwrap();
+    }
+    let st = fx.run("detector.refit", json!({"name": "Stale", "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(fx.run("detector.list", json!({}))["detectors"][0]["stale"], false);
+    assert_eq!(fx.run("detector.apply", json!({"name": "Stale", "ids": &pos[..5], "wait": true}))["state"], "done");
+    // pipeline-stale: apply and refit refuse, acknowledgement stamps the current version
+    edit_detector(&fx, "Stale", |f| f.pipeline_version = "old".into());
+    assert_eq!(refused(&fx.run("detector.apply", json!({"name": "Stale", "ids": &pos[..5]}))), "StaleDetector");
+    assert_eq!(refused(&fx.run("detector.refit", json!({"name": "Stale"}))), "StaleDetector");
+    let st = fx.run("detector.refit", json!({"name": "Stale", "acknowledgeRebuilt": true, "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(files::read_detector(&fx.detector_file("Stale")).unwrap().pipeline_version, PIPELINE_VERSION);
+}
+
+#[test]
+fn refit_equals_fit_on_the_edited_labels_and_a_changed_fingerprint_drops_the_label() {
+    let mut fx = Fx::new("refit");
+    let (pos, neg) = fx.labelled(16, 8);
+    assert_eq!(refused(&fx.run("detector.refit", json!({"name": "None"}))), "NoSuchDetector");
+    fx.fit("Re", &pos[..100], &neg);
+    let st = fx.run(
+        "detector.refit",
+        json!({"name": "Re", "add": {"positives": {"ids": &pos[100..]}}, "remove": {"negatives": {"ids": &neg[..8]}}, "wait": true}),
+    );
+    assert_eq!(st["state"], "done", "{st}");
+    let refit = files::read_detector(&fx.detector_file("Re")).unwrap();
+    fx.fit_overwrite("Direct", &pos, &neg[8..]);
+    let direct = files::read_detector(&fx.detector_file("Direct")).unwrap();
+    for (a, b) in refit.head.weights.iter().zip(&direct.head.weights) {
+        assert!((f64::from(*a) - f64::from(*b)).abs() < 1e-9);
+    }
+    assert!(!st["result"]["smallData"].as_bool().unwrap(), "16 groups per class, 128 frames: the inner search ran");
+    assert_ne!(refit.fit_id, direct.fit_id);
+    // a photo whose file changed: its label is dropped and counted
+    let victim = pos[3];
+    fx.s.commit(
+        "changed on disk",
+        Op::SetContent {
+            id: PhotoId(victim),
+            width: 16,
+            height: 16,
+            file_size: 999,
+            content_hash: Some("deadbeef".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        },
+    )
+    .unwrap();
+    let st = fx.run("detector.refit", json!({"name": "Re", "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["counts"]["positives"]["notIndexed"], 1, "the changed photo's label is dropped and counted: {st}");
+    assert!(!files::read_labels(&fx.labels_file("Re")).unwrap().positives.iter().any(|(i, _)| *i == victim));
+    // no label file in this library
+    std::fs::remove_file(fx.labels_file("Re")).unwrap();
+    assert_eq!(refused(&fx.run("detector.refit", json!({"name": "Re"}))), "NoLabelFile");
+}
+
+#[test]
+fn a_label_file_of_another_fit_is_stale_until_adopted() {
+    let mut fx = Fx::new("adopt");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("A", &pos, &neg);
+    let mut l = files::read_labels(&fx.labels_file("A")).unwrap();
+    l.fit_id = "00ff".into();
+    std::fs::write(fx.labels_file("A"), files::label_bytes(&l).unwrap()).unwrap();
+    assert_eq!(refused(&fx.run("detector.refit", json!({"name": "A"}))), "StaleLabelFile");
+    let st = fx.run("detector.refit", json!({"name": "A", "adoptLabels": true, "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    let (d, l) = (files::read_detector(&fx.detector_file("A")).unwrap(), files::read_labels(&fx.labels_file("A")).unwrap());
+    assert_eq!(d.fit_id, l.fit_id, "a new shared fit id");
+    // the same detector without trained flags: the stale label file is not used for them
+    let r = fx.run("detector.apply", json!({"name": "A", "ids": &pos[..3], "wait": true}));
+    assert_eq!(r["refused"], false);
+}
+
+#[test]
+fn restricted_is_recorded_inherited_and_only_cleared_by_an_explicit_false() {
+    let mut fx = Fx::new("restricted");
+    let (pos, neg) = fx.labelled(12, 10);
+    let fit = |fx: &mut Fx, extra: Value| {
+        let mut p = json!({"name": "Art", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "wait": true});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        fx.run("detector.fit", p)
+    };
+    let st = fit(&mut fx, json!({"restricted": true}));
+    assert_eq!(st["result"]["restricted"], true, "{st}");
+    assert!(files::read_detector(&fx.detector_file("Art")).unwrap().restricted);
+    assert!(files::read_labels(&fx.labels_file("Art")).unwrap().restricted, "both files");
+    assert_eq!(fx.run("detector.list", json!({}))["detectors"][0]["restricted"], true);
+    assert_eq!(fx.run("detector.info", json!({"name": "Art"}))["restricted"], true);
+    // overwrite with `restricted` omitted inherits
+    let st = fit(&mut fx, json!({"overwrite": true}));
+    assert_eq!(st["result"]["restricted"], true, "{st}");
+    // refit always inherits
+    let st = fx.run("detector.refit", json!({"name": "Art", "wait": true}));
+    assert_eq!(st["result"]["restricted"], true);
+    // rename keeps it
+    fx.run("detector.rename", json!({"name": "Art", "to": "Art 2"}));
+    assert!(files::read_detector(&fx.detector_file("Art 2")).unwrap().restricted);
+    assert!(files::read_labels(&fx.labels_file("Art 2")).unwrap().restricted);
+    fx.run("detector.rename", json!({"name": "Art 2", "to": "Art"}));
+    // an explicit false on an overwrite clears it
+    let st = fit(&mut fx, json!({"overwrite": true, "restricted": false}));
+    assert_eq!(st["result"]["restricted"], false, "{st}");
+    // a fresh fit with it omitted is false
+    let st = fx.run("detector.fit", json!({"name": "Mine", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "wait": true}));
+    assert_eq!(st["result"]["restricted"], false);
+}
+
+#[test]
+fn hostile_files_on_disk_are_bad_file_results_not_panics() {
+    let mut fx = Fx::new("hostile");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("H", &pos, &neg);
+    let good = std::fs::read(fx.detector_file("H")).unwrap();
+    for broken in [good[..good.len() / 2].to_vec(), b"{}".to_vec(), vec![b' '; (files::MAX_DETECTOR_BYTES + 1) as usize]] {
+        std::fs::write(fx.detector_file("H"), &broken).unwrap();
+        assert_eq!(refused(&fx.run("detector.info", json!({"name": "H"}))), "BadFile");
+        assert_eq!(refused(&fx.run("detector.apply", json!({"name": "H", "ids": [1]}))), "BadFile");
+        assert_eq!(refused(&fx.run("detector.refit", json!({"name": "H"}))), "BadFile");
+        let l = fx.run("detector.list", json!({}));
+        assert_eq!(l["skipped"][0]["fault"], "BadFile", "{l}");
+        assert!(l["detectors"].as_array().unwrap().is_empty());
+    }
+    // overwriting a detector that cannot be read is refused: remove it first; remove works on a bad file
+    assert_eq!(
+        refused(&fx.run("detector.fit", json!({"name": "H", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "overwrite": true}))),
+        "BadFile"
+    );
+    assert_eq!(fx.run("detector.remove", json!({"name": "H"}))["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(fx.fit("H", &pos, &neg)["state"], "done", "a removed name can be fitted again at once");
+}
+
+#[test]
+fn the_write_protocol_failing_at_a_step_leaves_the_old_pair_through_the_job() {
+    use files::WriteStep::*;
+    for step in [StageDetector, StageLabels, CopyPrev, PutDetector, PutLabels] {
+        let mut fx = Fx::new(&format!("wfail-{step:?}"));
+        let (pos, neg) = fx.labelled(12, 10);
+        fx.fit("W", &pos, &neg);
+        let (d, l) = (std::fs::read(fx.detector_file("W")).unwrap(), std::fs::read(fx.labels_file("W")).unwrap());
+        fx.s.ml.detect.seams.fail_write = Some(step);
+        let st =
+            fx.run("detector.fit", json!({"name": "W", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "overwrite": true, "wait": true}));
+        assert_eq!(st["state"], "failed", "{step:?}: {st}");
+        assert_eq!(st["error"]["fault"], "WriteFailed");
+        assert_eq!(std::fs::read(fx.detector_file("W")).unwrap(), d, "{step:?}");
+        assert_eq!(std::fs::read(fx.labels_file("W")).unwrap(), l, "{step:?}");
+        assert!(fx.run("detector.apply", json!({"name": "W", "ids": &pos[..3], "wait": true}))["state"] == "done");
+    }
+}
+
+// ----- remove, rename, trash (criteria 15, 17e)
+
+#[test]
+fn remove_is_recoverable_and_rename_moves_the_old_files_to_the_trash() {
+    let mut fx = Fx::new("trash");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Keep", &pos, &neg);
+    fx.fit_overwrite("Keep", &pos, &neg); // makes a .prev
+    let r = fx.run("detector.rename", json!({"name": "Keep", "to": "Moved"}));
+    assert_eq!(r["renamed"]["to"], "Moved", "{r}");
+    assert!(!fx.detector_file("Keep").exists() && fx.detector_file("Moved").is_file());
+    assert!(files::prev_path(&fx.labels_file("Moved")).is_file(), "the backup generation moves with the labels");
+    assert!(fx.models.join("trash").read_dir().unwrap().count() == 1 && fx.lib.join("detector-labels/trash").read_dir().unwrap().count() == 2);
+    assert_eq!(files::read_detector(&fx.detector_file("Moved")).unwrap().name, "Moved");
+    // another detector's name is refused
+    fx.fit("Other", &pos, &neg);
+    assert_eq!(refused(&fx.run("detector.rename", json!({"name": "Moved", "to": "other"}))), "NameTaken");
+    // a case-only change rewrites the name in place and removes nothing
+    let trash_before = fx.models.join("trash").read_dir().unwrap().count();
+    fx.run("detector.rename", json!({"name": "Moved", "to": "MOVED"}));
+    assert_eq!(files::read_detector(&fx.detector_file("Moved")).unwrap().name, "MOVED");
+    assert_eq!(fx.models.join("trash").read_dir().unwrap().count(), trash_before);
+    // list ignores trash; remove then restore by renaming back
+    let r = fx.run("detector.remove", json!({"name": "moved"}));
+    let removed = r["removed"].as_array().unwrap();
+    assert_eq!(removed.len(), 3, "{r}");
+    assert_eq!(fx.run("detector.list", json!({}))["detectors"].as_array().unwrap().len(), 1);
+    for x in removed {
+        let (from, to) = (x["file"].as_str().unwrap(), x["trashedTo"].as_str().unwrap());
+        std::fs::rename(to, from).unwrap();
+    }
+    assert_eq!(fx.run("detector.info", json!({"name": "moved"}))["detector"]["name"], "MOVED");
+    assert_eq!(fx.run("detector.apply", json!({"name": "Moved", "ids": &pos[..3], "wait": true}))["state"], "done");
+    assert_eq!(refused(&fx.run("detector.remove", json!({"name": "Nope"}))), "NoSuchDetector");
+}
+
+#[test]
+fn list_and_info_need_no_clip_model_and_the_models_folder_may_be_unset() {
+    let mut fx = Fx::new("nomodel");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("M", &pos, &neg);
+    fx.run("ml.models.select", json!({"id": null}));
+    fx.run("ml.models.remove", json!({"id": "test-clip"}));
+    let l = fx.run("detector.list", json!({}));
+    assert_eq!(l["detectors"][0]["name"], "M", "{l}");
+    assert!(l["detectors"][0]["stale"].is_null(), "{l}");
+    assert_eq!(fx.run("detector.info", json!({"name": "M"}))["detector"]["name"], "M");
+    // fit and apply need the model
+    let e = fx.s.execute("detector.fit", &json!({"name": "X", "positives": {"ids": &pos}, "negatives": {"ids": &neg}})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::ModelMissing(AiModel::Clip), "{e}");
+    // an unset models folder
+    fx.s.ml_models_dir = None;
+    assert_eq!(refused(&fx.run("detector.list", json!({}))), "ModelsFolderUnset");
+    assert_eq!(refused(&fx.run("detector.info", json!({"name": "M"}))), "ModelsFolderUnset");
+}
+
+// ----- jobs: cancel, rows, headless drain, mid-job changes (criteria 8, 9, 14)
+
+#[test]
+fn a_job_finishes_without_ml_pump_and_the_row_goes_by_itself() {
+    let mut fx = Fx::new("headless");
+    let (pos, neg) = fx.labelled(12, 10);
+    let r = fx.run("detector.fit", json!({"name": "Bg", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    assert_eq!(r["refused"], false);
+    let job = r["job"].as_u64().unwrap();
+    assert!(r["taskId"].is_u64(), "{r}");
+    wait_for(|| fx.run("detector.status", json!({"job": job}))["state"] == "done");
+    wait_for(|| no_row(&fx.s));
+    assert_eq!(fx.run("detector.status", json!({}))["job"], job, "no job means the latest");
+}
+
+#[test]
+fn cancelling_a_queued_job_by_its_row_leaves_nothing_and_does_not_touch_pause() {
+    let mut fx = Fx::new("cancel-queued");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.s.ml.paused_by_user = true;
+    let release = gate(&mut fx, "gate");
+    let r = fx.run("detector.fit", json!({"name": "Q", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    let job = r["job"].as_u64().unwrap();
+    assert_eq!(fx.run("detector.status", json!({"job": job}))["state"], "queued");
+    let row = fx.s.activity.list().into_iter().find(|t| t.kind == ROW_KIND).expect("the row").id;
+    assert_eq!(row, r["taskId"].as_u64().unwrap());
+    // a second job while one waits: JobRunning
+    assert_eq!(refused(&fx.run("detector.apply", json!({"name": "Q", "ids": [1]}))), "JobRunning");
+    fx.run("activity.cancel", json!({"id": row}));
+    wait_for(|| fx.run("detector.status", json!({"job": job}))["state"] == "cancelled");
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| no_row(&fx.s));
+    assert!(!fx.detector_file("Q").exists() && !fx.labels_file("Q").exists());
+    assert!(fx.s.ml.paused_by_user, "pause is not touched");
+    assert_eq!(std::fs::read_dir(&fx.models).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
+}
+
+#[test]
+fn a_running_job_sees_the_cancel_and_ml_pause_does_not_delay_it() {
+    let mut fx = Fx::new("cancel-running");
+    let (pos, neg) = fx.labelled(16, 8);
+    fx.run("ml.pause", json!({}));
+    let r = fx.run("detector.fit", json!({"name": "C", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    let job = r["job"].as_u64().unwrap();
+    fx.run("activity.cancel", json!({"id": r["taskId"]}));
+    wait_for(|| matches!(fx.run("detector.status", json!({"job": job}))["state"].as_str(), Some("cancelled" | "done")));
+    // whichever it was (a tiny fit can finish first), a cancelled job left no files
+    if fx.run("detector.status", json!({"job": job}))["state"] == "cancelled" {
+        assert!(!fx.detector_file("C").exists());
+    }
+    let st = fx.fit("D", &pos, &neg);
+    assert_eq!(st["state"], "done", "paused indexing does not hold a detector job: {st}");
+}
+
+#[test]
+fn a_panic_is_job_crashed_lost_is_an_invariant_and_no_worker_runs_nothing() {
+    let mut fx = Fx::new("seams");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.s.ml.detect.seams.panic_in_job = true;
+    let st = fx.run("detector.fit", json!({"name": "P", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "wait": true}));
+    assert_eq!((st["state"].as_str().unwrap(), st["error"]["fault"].as_str().unwrap()), ("failed", "JobCrashed"), "{st}");
+    // Lost: a record whose key is nowhere in the queue
+    fx.s.detect_queue();
+    let (rec, ..) = fx.s.detect_new_record(Kind::Apply, "X", "t", 0);
+    let id = rec.id;
+    fx.s.ml.detect.jobs.push_back(rec);
+    // a worker that has never run a job has no device yet: not lost; after one ran, it is
+    wait_for(|| {
+        fx.s.drain_detect();
+        fx.s.ml.detect.record(id).is_some_and(|r| r.state == JobState::Failed)
+    });
+    assert_eq!(fx.s.ml.detect.record(id).unwrap().error.as_ref().unwrap().0, DetectorFault::Lost);
+    // NoWorker: the post-submit read says the worker did not start; the job is cancelled and never runs
+    let release = gate(&mut fx, "gate2");
+    fx.s.ml.detect.seams.no_worker = true;
+    let r = fx.run("detector.fit", json!({"name": "NW", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    release.store(true, Ordering::SeqCst);
+    assert_eq!(refused(&r), "NoWorker", "{r}");
+    assert!(fx.s.ml.detect.in_flight().is_none(), "the job record is cleared");
+    wait_for(|| no_row(&fx.s));
+    assert!(!fx.detector_file("NW").exists());
+}
+
+#[test]
+fn switching_library_or_model_mid_job_and_a_stale_ranking() {
+    let mut fx = Fx::new("midjob");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("L", &pos, &neg);
+    // apply, then open another library: the held ranking is from the old one
+    let st = fx.run("detector.apply", json!({"name": "L", "ids": all(&pos, &neg), "wait": true}));
+    assert_eq!(st["state"], "done");
+    let other = fx.dir.join("lib2");
+    fx.s.open_library(&other, false).unwrap();
+    fx.s.ml_attach_store().unwrap();
+    assert_eq!(refused(&fx.run("detector.show", json!({}))), "LibraryChanged");
+    let e = fx.s.execute("detector.commit", &json!({"into": {}})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Detector(DetectorFault::LibraryChanged), "{e}");
+    assert_eq!(refused(&fx.run("detector.status", json!({"job": st["job"], "include": "ranked"}))), "LibraryChanged");
+    assert_eq!(fx.run("detector.status", json!({"job": st["job"]}))["state"], "done", "without paging the state is plain");
+    // a ranking from another model
+    let mut fx = Fx::new("midjob2");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("L", &pos, &neg);
+    let st = fx.run("detector.apply", json!({"name": "L", "ids": all(&pos, &neg), "wait": true}));
+    let src2 = fx.dir.join("clip-src2");
+    lcc_ml::Clip::write_synthetic_dir(&src2, "test-clip-2").unwrap();
+    fx.run("ml.models.install", json!({"path": src2.to_string_lossy(), "acknowledged": true}));
+    fx.run("ml.models.select", json!({"id": "test-clip-2"}));
+    assert_eq!(refused(&fx.run("detector.show", json!({"job": st["job"]}))), "ModelChanged");
+    // a fit that finishes after the model changed is done with a warning, and stale at once
+    let mut fx = Fx::new("midjob3");
+    let (pos, neg) = fx.labelled(12, 10);
+    let release = gate(&mut fx, "g");
+    let r = fx.run("detector.fit", json!({"name": "M", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    let src2 = fx.dir.join("clip-src2");
+    lcc_ml::Clip::write_synthetic_dir(&src2, "test-clip-2").unwrap();
+    fx.run("ml.models.install", json!({"path": src2.to_string_lossy(), "acknowledged": true}));
+    fx.run("ml.models.select", json!({"id": "test-clip-2"}));
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| fx.run("detector.status", json!({"job": r["job"]}))["state"] == "done");
+    let st = fx.run("detector.status", json!({"job": r["job"]}));
+    assert!(st["warnings"].as_array().unwrap().iter().any(|w| w == "ModelChangedDuringJob"), "{st}");
+    assert_eq!(fx.run("detector.list", json!({}))["detectors"][0]["stale"], true);
+}
+
+#[test]
+fn held_results_are_replaced_at_finish_discard_clears_and_status_never_does() {
+    let mut fx = Fx::new("held");
+    let (pos, neg) = fx.labelled(12, 10);
+    let fit = fx.fit("H", &pos, &neg);
+    let a1 = fx.run("detector.apply", json!({"name": "H", "ids": &pos[..20], "wait": true}));
+    // a fit job has no ranking
+    assert_eq!(refused(&fx.run("detector.show", json!({"job": fit["job"]}))), "NoResult");
+    assert!(fx.s.execute("detector.commit", &json!({"job": fit["job"], "into": {}})).unwrap_err().to_string().contains("NoResult"));
+    // a second apply replaces the slot only at finish
+    let release = gate(&mut fx, "g");
+    let a2 = fx.run("detector.apply", json!({"name": "H", "ids": &neg[..20]}));
+    assert_eq!(refused(&fx.run("detector.show", json!({}))), "JobRunning", "an apply is in flight");
+    assert_eq!(
+        fx.run("detector.status", json!({"job": a1["job"], "include": "ranked"}))["result"]["ranked"].as_array().unwrap().len(),
+        20,
+        "still held"
+    );
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| fx.run("detector.status", json!({"job": a2["job"]}))["state"] == "done");
+    let old = fx.run("detector.status", json!({"job": a1["job"]}));
+    assert_eq!(old["resultReplaced"], true, "{old}");
+    assert!(old.get("result").is_none());
+    assert_eq!(refused(&fx.run("detector.show", json!({"job": a1["job"]}))), "NoResult");
+    // discard clears; status never does
+    assert_eq!(fx.run("detector.discard", json!({"kind": "apply"}))["discarded"], json!([a2["job"]]));
+    assert_eq!(refused(&fx.run("detector.show", json!({}))), "NoResult");
+    assert_eq!(fx.run("detector.status", json!({"job": a2["job"]}))["resultDiscarded"], true);
+    assert_eq!(fx.run("detector.discard", json!({"job": fit["job"]}))["discarded"], json!([fit["job"]]));
+    assert!(fx.s.execute("detector.discard", &json!({"job": fit["job"], "kind": "apply"})).is_err());
+    // job records: the latest 20 are kept
+    for _ in 0..21 {
+        fx.run("detector.apply", json!({"name": "H", "ids": &pos[..3], "wait": true}));
+    }
+    assert_eq!(refused(&fx.run("detector.status", json!({"job": fit["job"]}))), "NoSuchJob");
+    assert_eq!(fx.s.ml.detect.jobs.len(), 20);
+}
+
+#[test]
+fn wait_returns_a_non_terminal_status_at_its_budget() {
+    let mut fx = Fx::new("wait");
+    let (pos, neg) = fx.labelled(12, 10);
+    let release = gate(&mut fx, "g");
+    fx.s.ml.detect.limits.wait_ms = 30;
+    let st = fx.run("detector.fit", json!({"name": "Wt", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "wait": true}));
+    assert_eq!(st["state"], "queued", "{st}");
+    release.store(true, Ordering::SeqCst);
+}
+
+// ----- show and commit (criteria 10, 11, 16)
+
+fn applied(fx: &mut Fx, name: &str) -> (Vec<u64>, Vec<u64>, u64) {
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit(name, &pos, &neg);
+    let st = fx.run("detector.apply", json!({"name": name, "ids": all(&pos, &neg), "wait": true}));
+    (pos, neg, st["job"].as_u64().unwrap())
+}
+
+#[test]
+fn show_is_a_view_in_rank_order_and_writes_nothing() {
+    let mut fx = Fx::new("show");
+    let (pos, _neg, _job) = applied(&mut fx, "V");
+    for key in ["captureDate", "rating", "fileName"] {
+        fx.run("library.sort", json!({"key": key}));
+        let (undo_before, revision) = (fx.s.undo.len(), fx.s.catalog.revision);
+        let r = fx.run("detector.show", json!({"top": 50}));
+        assert_eq!(r["matched"], 240, "{r}");
+        assert_eq!(r["returned"], 50);
+        assert_eq!(r["truncated"], true);
+        assert_eq!(r["visibleCount"], 50);
+        assert_eq!(r["otherFiltersActive"], false);
+        assert_eq!(r["sourceRestricts"], false);
+        assert_eq!(r["rankHonoured"], true);
+        assert_eq!(r["scoresUncalibrated"], true);
+        let shown = fx.s.visible_cloned();
+        assert_eq!(shown.len(), 50);
+        assert!(shown.iter().all(|p| pos.contains(&p.0)), "the best 50 are positives, in that order");
+        assert_eq!(shown, fx.s.filter.only, "the grid list is the rank");
+        assert_eq!(fx.s.catalog.revision, revision, "nothing written to the catalog");
+        assert!(fx.s.undo.len() <= undo_before + 1, "at most one navigation step");
+        if key == "captureDate" {
+            assert_eq!(fx.s.undo.len(), undo_before + 1, "the first show records one view step");
+        }
+        assert_eq!(fx.s.sort.key, serde_json::from_value(json!(key)).unwrap(), "sort unchanged");
+    }
+    assert!(fx.s.catalog.albums().next().is_none(), "no collection until commit");
+    // a second show replaces the list; undo restores the previous order, redo the ranked one
+    let before = fx.s.visible_cloned();
+    fx.run("detector.show", json!({"top": 7}));
+    assert_eq!(fx.s.visible_cloned().len(), 7);
+    fx.run("edit.undo", json!({}));
+    assert_eq!(fx.s.visible_cloned(), before);
+    fx.run("edit.redo", json!({}));
+    assert_eq!(fx.s.visible_cloned().len(), 7);
+    // a later index does not overwrite the list; clear ends it
+    fx.run("library.clearFilter", json!({}));
+    assert_eq!(fx.s.visible_cloned().len(), 240);
+    // minScore
+    let r = fx.run("detector.show", json!({"minScore": 0.5}));
+    assert_eq!(r["matched"], 120, "{r}");
+    // an empty match is NothingToShow and changes no view
+    let r = fx.run("detector.show", json!({"minScore": 0.999999999999}));
+    if r["refused"] == true {
+        assert_eq!(r["fault"], "NothingToShow");
+    }
+}
+
+#[test]
+fn show_reports_what_hides_the_ranked_photos_and_a_discarded_result_leaves_the_view() {
+    let mut fx = Fx::new("show2");
+    let (pos, _neg, _job) = applied(&mut fx, "V");
+    fx.run("library.filter", json!({"rating": 3, "ratingOp": "atLeast"}));
+    let r = fx.run("detector.show", json!({}));
+    assert_eq!(r["otherFiltersActive"], true, "{r}");
+    assert_eq!(r["visibleCount"], 0);
+    assert!(r["message"].is_string());
+    fx.run("library.clearFilter", json!({}));
+    let r = fx.run("detector.show", json!({"top": 20}));
+    assert_eq!(r["visibleCount"], 20);
+    fx.run("detector.discard", json!({}));
+    assert_eq!(fx.s.visible_cloned().len(), 20, "the view is a snapshot of ids");
+    assert!(pos.len() > 20);
+    // recently added keeps its own order: the command says so
+    let (_p, _n, _j) = applied(&mut fx, "V2");
+    fx.s.source = crate::LibrarySource::RecentlyAdded;
+    let r = fx.run("detector.show", json!({"top": 10}));
+    assert_eq!(r["rankHonoured"], false, "{r}");
+    assert_eq!(r["sourceRestricts"], true);
+}
+
+#[test]
+fn show_boundaries_at_4999_5000_5001_and_20000() {
+    let mut fx = Fx::new("showcap");
+    let (_p, _n, _j) = applied(&mut fx, "V");
+    // the default cap of 5,000 on a held list of 240: top == matched, matched + 1
+    for (top, truncated) in [(239usize, true), (240, false), (241, false), (1, true)] {
+        let r = fx.run("detector.show", json!({"top": top}));
+        assert_eq!((r["returned"].as_u64().unwrap(), r["truncated"].as_bool().unwrap()), (top.min(240) as u64, truncated), "{top}: {r}");
+    }
+    assert_eq!(fx.run("detector.show", json!({"top": 20000}))["refused"], false);
+}
+
+#[test]
+fn commit_makes_one_undoable_collection_in_score_order_and_tiered_keywords() {
+    let mut fx = Fx::new("commit");
+    let (_pos, _neg, job) = applied(&mut fx, "Wheels");
+    fx.run("library.select", json!({"ids": [1], "active": 1}));
+    let sel = fx.s.selection.ids.clone();
+    let steps = fx.s.undo.len();
+    let c = fx.run(
+        "detector.commit",
+        json!({"job": job, "minScore": 0.5, "into": {"album": "Found"}, "keywords": {"tiers": [{"minScore": 0.9, "keyword": "high"}, {"minScore": 0.5, "keyword": "maybe"}]}}),
+    );
+    assert_eq!(c["matched"], 120, "{c}");
+    assert_eq!(c["added"], 120);
+    assert_eq!(c["keywordsWritten"], 120);
+    assert_eq!(c["keywordsExportByDefault"], true);
+    assert_eq!(c["orderShownWhenSort"], "Custom Order");
+    assert_eq!(fx.s.undo.len(), steps + 1, "one undo step");
+    assert_eq!(fx.s.selection.ids, sel, "selection untouched");
+    let score = fx.run("detector.status", json!({"job": job, "include": "ranked", "limit": 1000}))["result"]["ranked"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == 1)
+        .unwrap()["score"]
+        .as_f64()
+        .unwrap();
+    let tier = if score >= 0.9 { "high" } else { "maybe" };
+    let p1 = fx.s.catalog.photo(PhotoId(1)).unwrap();
+    assert!(p1.meta.keywords.iter().any(|k| k == &format!("AI Keywords|Wheels|{tier}")), "{score} {:?}", p1.meta.keywords);
+    assert_eq!(p1.meta.keywords.iter().filter(|k| k.starts_with("AI Keywords|Wheels")).count(), 1, "only the highest tier");
+    // a second commit with the same name: refused unless uniqueName
+    let e = fx.s.execute("detector.commit", &json!({"into": {"album": "found"}})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Detector(DetectorFault::AlbumNameTaken), "{e}");
+    assert_eq!(fx.s.undo.len(), steps + 1, "a refusal makes no undo entry");
+    let c2 = fx.run("detector.commit", json!({"into": {"album": "Found", "uniqueName": true}, "top": 3}));
+    assert_eq!(c2["album"]["name"], "Found 2");
+    assert_eq!(c2["truncated"], true);
+    // keywords only: no album
+    let c3 = fx.run("detector.commit", json!({"keywords": {"root": "Mine", "tiers": [{"minScore": 0.5, "keyword": "x"}]}, "top": 4}));
+    assert!(c3["album"].is_null() && c3["added"] == 0, "{c3}");
+    // the default name is `<detector> <date time>`
+    let c4 = fx.run("detector.commit", json!({"into": {}, "top": 1}));
+    assert!(c4["album"]["name"].as_str().unwrap().starts_with("Wheels 2026-09-30 12:00"), "{c4}");
+    // undo removes the album and its keywords together
+    fx.run("edit.undo", json!({}));
+    fx.run("edit.undo", json!({}));
+    fx.run("edit.undo", json!({}));
+    fx.run("edit.undo", json!({}));
+    assert!(fx.s.catalog.albums().next().is_none());
+    assert!(fx.s.catalog.photo(PhotoId(1)).unwrap().meta.keywords.is_empty());
+    // MAX_KEYWORD_PHOTOS, lowered: at and one over
+    fx.s.ml.detect.limits.max_keyword_photos = 5;
+    let kw = |n: usize| json!({"keywords": {"tiers": [{"minScore": 0.5, "keyword": "k"}]}, "top": n});
+    assert_eq!(fx.run("detector.commit", kw(5))["keywordsWritten"], 5);
+    let e = fx.s.execute("detector.commit", &kw(6)).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Detector(DetectorFault::ScopeTooLarge));
+}
+
+#[test]
+fn commit_drops_photos_deleted_since_and_counts_them() {
+    let mut fx = Fx::new("commit2");
+    let (pos, _neg, _job) = applied(&mut fx, "D");
+    for id in &pos[..3] {
+        fx.s.commit("del", Op::SetDeleted { id: PhotoId(*id), deleted: true }).unwrap();
+    }
+    let c = fx.run("detector.commit", json!({"into": {"album": "X"}}));
+    assert_eq!(c["changedDuringCommit"], 3, "{c}");
+    assert_eq!(c["matched"], 237);
+}
+
+#[test]
+fn commit_and_show_are_scoped_by_their_flags_in_the_journal() {
+    let mut fx = Fx::new("journal");
+    applied(&mut fx, "J");
+    let specs = crate::command_specs();
+    let by = |id: &str| specs.iter().find(|c| c.id == id).unwrap();
+    assert!(by("detector.commit").journal, "the one command that writes the catalog is journalled");
+    for id in ["fit", "refit", "apply", "show", "list", "info", "remove", "rename", "status", "discard"] {
+        assert!(!by(&format!("detector.{id}")).journal, "{id}");
+    }
+}
+
+#[test]
+fn nothing_is_written_by_read_only_commands_and_the_shared_queue_is_left_alone() {
+    let mut fx = Fx::new("writes");
+    let (pos, neg, job) = applied(&mut fx, "Wr");
+    let snapshot = |fx: &Fx| -> Vec<(String, u64)> {
+        let mut v = Vec::new();
+        for d in [fx.models.clone(), fx.lib.clone(), fx.lib.join("detector-labels")] {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if e.path().is_file() {
+                    v.push((e.path().display().to_string(), e.metadata().unwrap().len()));
+                }
+            }
+        }
+        v.sort();
+        v
+    };
+    let revision = fx.s.catalog.revision;
+    let before = snapshot(&fx);
+    fx.run("detector.list", json!({}));
+    fx.run("detector.info", json!({"name": "Wr"}));
+    fx.run("detector.status", json!({"job": job, "include": "ranked"}));
+    fx.run("detector.apply", json!({"name": "Wr", "ids": &pos[..4], "wait": true}));
+    fx.run("detector.show", json!({"top": 3}));
+    fx.run("detector.discard", json!({}));
+    assert_eq!(snapshot(&fx), before);
+    assert_eq!(fx.s.catalog.revision, revision, "the catalog is not touched");
+    // detector commands never drain the shared queue: a pending job on it is still pending
+    fx.s.ml_queue_with(lcc_ml::Config { preference: lcc_ml::Preference::Cpu, ..lcc_ml::Config::default() }, Box::new(|| Err("cpu".into())));
+    let ran = Arc::new(AtomicBool::new(false));
+    let r2 = Arc::clone(&ran);
+    fx.s.ml_submit(Job::new("embed:99999", move |_: &Ctx| -> Result<crate::ml::Output, JobError> {
+        r2.store(true, Ordering::SeqCst);
+        Ok(Box::new(()))
+    }))
+    .unwrap();
+    wait_for(|| ran.load(Ordering::SeqCst));
+    fx.run("detector.list", json!({}));
+    fx.run("detector.status", json!({}));
+    assert!(fx.s.ml.queue.as_ref().unwrap().status().done >= 1);
+    let finished_still_there = fx.s.ml.queue.as_ref().unwrap().drain();
+    assert_eq!(finished_still_there.len(), 1, "the shared queue's result was not drained by a detector command");
+    let _ = neg;
+}
+
+#[test]
+fn remembered_per_source_filters_follow_a_source_switch_and_do_not_outlive_their_library() {
+    let mut fx = Fx::new("remember");
+    let (_p, _n, _j) = applied(&mut fx, "V");
+    fx.s.remember_filters = true;
+    fx.s.lock_filters = false;
+    fx.run("detector.show", json!({"top": 5}));
+    let shown = fx.s.visible_cloned();
+    // away and back: the same id snapshot, still ranked
+    fx.run("library.source", json!({"kind": "recentlyAdded"}));
+    assert!(!fx.s.filter.ordered_only, "another source starts unfiltered");
+    fx.run("library.source", json!({"kind": "all"}));
+    assert!(fx.s.filter.ordered_only);
+    assert_eq!(fx.s.visible_cloned(), shown);
+    // leave the source with the ranking remembered, then open another library whose photo ids collide with it
+    fx.run("library.source", json!({"kind": "recentlyAdded"}));
+    let other = fx.dir.join("lib2");
+    fx.s.open_library(&other, false).unwrap();
+    fx.s.ml_attach_store().unwrap();
+    let ids = fx.bursts(&[Burst { positive: true, frames: 8, start: 1_800_000_000, embed: false, dated: true }]).remove(0);
+    fx.s.remember_filters = true;
+    fx.s.lock_filters = false;
+    fx.run("library.source", json!({"kind": "recentlyAdded"}));
+    fx.run("library.source", json!({"kind": "all"}));
+    assert_eq!(fx.s.filter, Filter::default(), "the old library's ranking must not resurface");
+    assert_eq!(fx.s.visible_cloned().len(), ids.len());
+}

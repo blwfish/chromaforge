@@ -248,8 +248,8 @@ pub(crate) fn label_bytes(f: &LabelFile) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------------------------------------------
 // The write protocol
 
-/// A named step of the write protocol (4.2): where a test makes a write fail.
-#[cfg(test)]
+/// A named step of the write protocol (4.2): where a test makes a write fail (production passes `None`).
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteStep {
     StageDetector,
@@ -277,30 +277,15 @@ pub(crate) struct Pair<'a> {
     pub overwrite: bool,
 }
 
-#[cfg(test)]
 type Inject = Option<WriteStep>;
-#[cfg(not(test))]
-type Inject = ();
 
-#[cfg(test)]
 fn fails(inject: Inject, step: WriteStep) -> std::io::Result<()> {
     if inject == Some(step) { Err(std::io::Error::other("injected failure")) } else { Ok(()) }
 }
-#[cfg(not(test))]
-fn fails(_: Inject, _: ()) -> std::io::Result<()> {
-    Ok(())
-}
 
-#[cfg(test)]
 macro_rules! step {
     ($inject:expr, $step:ident) => {
         fails($inject, WriteStep::$step)
-    };
-}
-#[cfg(not(test))]
-macro_rules! step {
-    ($inject:expr, $step:ident) => {
-        fails($inject, ())
     };
 }
 

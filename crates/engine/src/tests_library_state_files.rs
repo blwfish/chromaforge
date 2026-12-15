@@ -114,8 +114,14 @@ fn a_backup_holds_what_the_engine_wrote_and_is_kept_and_nothing_else() {
 /// are the writers that need a model, a scan or a background job to run, which a test of commands doesn't start.
 #[test]
 fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
-    for kept in [crate::people_store::FILE, crate::concepts_store::FILE, lcc_publish::FILE, crate::app_store::PRESETS, crate::app_store::PROFILES_DIR, crate::ml::detect::LABELS_DIR]
-    {
+    for kept in [
+        crate::people_store::FILE,
+        crate::concepts_store::FILE,
+        lcc_publish::FILE,
+        crate::app_store::PRESETS,
+        crate::app_store::PROFILES_DIR,
+        crate::ml::detect::LABELS_DIR,
+    ] {
         assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
     }
     let left_out = [

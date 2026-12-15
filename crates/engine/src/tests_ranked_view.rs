@@ -147,7 +147,6 @@ fn a_ranked_view_is_not_any_collections_custom_order() {
     s.execute("library.select", &json!({"ids": ids, "active": ids[0]})).unwrap();
     let a = s.execute("album.create", &json!({"name": "Mine", "addSelected": true})).unwrap()["id"].as_u64().unwrap();
     s.execute("album.setPhotoOrder", &json!({"album": a, "ids": [ids[3], ids[2], ids[1], ids[0]]})).unwrap();
-    s.execute("library.setSource", &json!({"source": "album", "id": a})).unwrap_or_else(|_| json!(null));
     s.source = LibrarySource::Album(lcc_catalog::AlbumId(a));
     assert!(s.custom_order_source().is_some(), "a collection with its own order");
     s.show_ranked(vec![PhotoId(ids[0]), PhotoId(ids[1])]);
