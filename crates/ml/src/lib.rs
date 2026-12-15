@@ -13,6 +13,7 @@
 //! - [`tags`]: AI keywords (#1945): zero-shot CLIP keywords over a vocabulary of words.
 //! - [`aesthetic`]: the AI aesthetic score (#488), a linear head on CLIP embeddings (zero-shot from captions, or fitted
 //!   to the user's ratings).
+//! - [`detector`]: user-trained detectors (the pure fit, grouped cross-validation and metric code of the linear head).
 //! - [`store`]: versioned binary embedding cache (`ml-embeddings-<id>.bin`) with atomic writes and torn-tail recovery.
 //!
 //! It is pure `std` (no `unsafe`, no C), and never panics: a job that panics ends as [`Outcome::Failed`], and the
@@ -29,6 +30,7 @@ pub mod bart;
 pub mod caption;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod clip;
+pub mod detector;
 pub mod device;
 pub mod encoder;
 pub mod known;
