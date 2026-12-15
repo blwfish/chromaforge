@@ -1143,3 +1143,52 @@ fn remembered_per_source_filters_follow_a_source_switch_and_do_not_outlive_their
     assert_eq!(fx.s.filter, Filter::default(), "the old library's ranking must not resurface");
     assert_eq!(fx.s.visible_cloned().len(), ids.len());
 }
+
+#[test]
+fn the_fit_caps_at_below_and_above() {
+    let mut fx = Fx::new("fitcaps");
+    let (pos, neg) = fx.labelled(12, 10);
+    let fit =
+        |fx: &mut Fx, name: &str| fx.run("detector.fit", json!({"name": name, "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "wait": true}));
+    // 240 labelled frames of dimension 4: 960 values
+    for (frames, values, ok) in [(240usize, 960usize, true), (239, 960, false), (241, 960, true), (240, 959, false), (240, 961, true)] {
+        fx.s.ml.detect.limits.fit = lcc_ml::detector::Limits { max_frames: frames, max_values: values };
+        let r = fit(&mut fx, &format!("C{frames}-{values}"));
+        assert_eq!(r["refused"] == false, ok, "{frames} frames, {values} values: {r}");
+        if !ok {
+            assert_eq!(refused(&r), "ScopeTooLarge");
+        }
+    }
+}
+
+#[test]
+fn a_cancel_after_the_point_of_no_return_lets_the_job_finish_its_writes() {
+    let mut fx = Fx::new("ponr");
+    let (pos, neg) = fx.labelled(12, 10);
+    let (reached, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    fx.s.ml.detect.seams.ponr_gate = Some((Arc::clone(&reached), Arc::clone(&release)));
+    let r = fx.run("detector.fit", json!({"name": "P", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    wait_for(|| reached.load(Ordering::SeqCst));
+    // the row has no cancel any more: `activity.cancel` refuses it, or it is ignored, but the job completes
+    let _ = fx.s.execute("activity.cancel", &json!({"id": r["taskId"]}));
+    release.store(true, Ordering::SeqCst);
+    let job = r["job"].as_u64().unwrap();
+    wait_for(|| matches!(fx.run("detector.status", json!({"job": job}))["state"].as_str(), Some("done" | "cancelled" | "failed")));
+    assert_eq!(fx.run("detector.status", json!({"job": job}))["state"], "done");
+    assert!(fx.detector_file("P").is_file() && fx.labels_file("P").is_file());
+}
+
+#[test]
+fn a_prevalence_adds_the_deployment_figures_and_their_caveat() {
+    let mut fx = Fx::new("prevalence");
+    let (pos, neg) = fx.labelled(16, 8);
+    let st = fx.run("detector.fit", json!({"name": "Pv", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "prevalence": 0.05, "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    let note = st["result"]["atPrevalenceNote"].as_str().unwrap();
+    assert!(note.contains("resemble"), "{note}");
+    assert!(st["result"]["folds"][0]["atPrevalence"].is_object(), "{st}");
+    let plain = fx.fit_overwrite("Pv", &pos, &neg);
+    assert!(plain["result"].get("atPrevalenceNote").is_none() && plain["result"]["folds"][0].get("atPrevalence").is_none());
+    assert_eq!(st["result"]["grouping"], "burst");
+    assert!(st["result"]["shootDays"]["positive"].as_u64().unwrap() >= 1);
+}

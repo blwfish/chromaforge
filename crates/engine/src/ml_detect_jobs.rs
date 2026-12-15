@@ -434,6 +434,8 @@ struct FitJob {
     fail_write: Option<files::WriteStep>,
     #[cfg(test)]
     panic: bool,
+    #[cfg(test)]
+    ponr_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
 }
 
 fn fit_report(job: &FitJob, out: &det::Output, labels_saved: bool) -> (Value, Vec<DetectorWarning>) {
@@ -482,6 +484,15 @@ impl Session {
     fn detect_start_fit(&mut self, req: FitRequest) -> Result<Value, Out> {
         let cmd = req.cmd;
         let FitRequest { name, positives, negatives, sources, shortfall, seed, prevalence, restricted, overwrite, wait, started, kind, .. } = req;
+        let cap = self.ml.detect.limits.fit.max_frames;
+        let named = positives.tally.requested.saturating_add(negatives.tally.requested);
+        if named > cap {
+            return Err(refuse_with(
+                DetectorFault::ScopeTooLarge,
+                format!("the sources name {named} photos, at most {cap} are used in one fit: name fewer"),
+                json!({"named": named, "max": cap}),
+            ));
+        }
         let active = self.detect_active(cmd)?;
         let dim = active.manifest.embed_dim as usize;
         let models = self.detect_models_dir()?;
@@ -550,6 +561,8 @@ impl Session {
             fail_write: self.ml.detect.fail_write_seam(),
             #[cfg(test)]
             panic: std::mem::take(&mut self.ml.detect.seams.panic_in_job),
+            #[cfg(test)]
+            ponr_gate: self.ml.detect.seams.ponr_gate.take(),
         };
         let (mut rec, guard, row_cancel, progress, started_flag) = self.detect_new_record(kind, &name, &active.tag, total);
         rec.counts = counts;
@@ -605,6 +618,13 @@ impl Session {
             guard.set_cancellable(false);
             if cancelled() {
                 return Err(JobError::Cancelled);
+            }
+            #[cfg(test)]
+            if let Some((reached, release)) = &fit.ponr_gate {
+                reached.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
             }
             let pair = files::Pair {
                 detector: &fit.detector_path,

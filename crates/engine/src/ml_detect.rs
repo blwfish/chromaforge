@@ -81,7 +81,7 @@ impl Default for Limits {
 
 /// Seams for outcomes real operations cannot produce (spec 5.4).
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Seams {
     /// Fail the fit job's write at this step of the protocol.
     pub fail_write: Option<files::WriteStep>,
@@ -89,6 +89,8 @@ pub(crate) struct Seams {
     pub panic_in_job: bool,
     /// Read `threaded` as false after the next submit.
     pub no_worker: bool,
+    /// The next fit job reaches the point of no return, sets the first flag and waits for the second.
+    pub ponr_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
