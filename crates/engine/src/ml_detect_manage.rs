@@ -199,7 +199,7 @@ impl Session {
             && let Ok(prev) = safe_read(&files::prev_path(old))
         {
             let target = files::prev_path(new);
-            if let Err(e) = lcc_catalog::safe_file::stage_private(&target, &prev).and_then(|t| std::fs::rename(t, &target)) {
+            if let Err(e) = files::stage_and_replace(&target, &prev) {
                 log::warn!("detector: could not copy the label backup to {}: {e}", target.display());
             }
         }

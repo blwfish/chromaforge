@@ -198,9 +198,15 @@ pub(crate) fn parse_detector(bytes: &[u8]) -> Result<DetectorFile, String> {
         return Err("its fit id is not a short hex string".into());
     }
     let [set] = f.feature_sets.as_slice() else { return Err(format!("{} feature sets, phase 1 detectors have one", f.feature_sets.len())) };
+    if set.name != super::FEATURE_SET {
+        return Err(format!("its feature set is `{}`, phase 1 detectors use `{}`", set.name, super::FEATURE_SET));
+    }
+    if set.tag.is_empty() {
+        return Err("its feature set names no model tag".into());
+    }
     f.head.validate(set.dim as usize)?;
-    if !f.training_ratio.is_finite() || !f.report.is_object() {
-        return Err("a number is not finite, or the report is not an object".into());
+    if !f.training_ratio.is_finite() || !(0.0..=1.0).contains(&f.training_ratio) || !f.report.is_object() {
+        return Err("its training ratio is not a number from 0 to 1, or the report is not an object".into());
     }
     Ok(f)
 }
@@ -221,7 +227,13 @@ pub(crate) fn parse_labels(bytes: &[u8]) -> Result<LabelFile, String> {
 
 pub(crate) fn read_detector(path: &Path) -> Result<DetectorFile, FileError> {
     let bytes = read_capped(path, MAX_DETECTOR_BYTES)?;
-    parse_detector(&bytes).map_err(|e| FileError::Bad(format!("{}: {e}", path.display())))
+    let f = parse_detector(&bytes).map_err(|e| FileError::Bad(format!("{}: {e}", path.display())))?;
+    // a file answers to its own name: a copy renamed by hand would otherwise shadow, or be shadowed by, the real one
+    let expected = format!("{DETECTOR_PREFIX}{}.json", file_stem(&f.name));
+    if path.file_name().and_then(|n| n.to_str()) != Some(expected.as_str()) {
+        return Err(FileError::Bad(format!("{}: the file is named for another detector than `{}` (expected {expected})", path.display(), f.name)));
+    }
+    Ok(f)
 }
 
 pub(crate) fn read_labels(path: &Path) -> Result<LabelFile, FileError> {
@@ -259,6 +271,8 @@ pub(crate) enum WriteStep {
     PutLabels,
     /// The restore of the old detector after the labels failed to go in.
     Restore,
+    /// Both at once: the labels fail to go in and the old detector cannot be put back (a failed rollback).
+    PutLabelsThenRestore,
 }
 
 /// A step that failed, and which files are left if the failure could not be undone.
@@ -280,7 +294,9 @@ pub(crate) struct Pair<'a> {
 type Inject = Option<WriteStep>;
 
 fn fails(inject: Inject, step: WriteStep) -> std::io::Result<()> {
-    if inject == Some(step) { Err(std::io::Error::other("injected failure")) } else { Ok(()) }
+    let hit = inject == Some(step)
+        || (inject == Some(WriteStep::PutLabelsThenRestore) && matches!(step, WriteStep::PutLabels | WriteStep::Restore));
+    if hit { Err(std::io::Error::other("injected failure")) } else { Ok(()) }
 }
 
 macro_rules! step {
@@ -298,9 +314,41 @@ fn put(tmp: &Path, dest: &Path, replace: bool) -> std::io::Result<()> {
         std::fs::rename(tmp, dest)
     } else {
         let r = safe_file::publish_new(tmp, dest);
-        // `publish_new` leaves the temporary as a second link
-        let _ = std::fs::remove_file(tmp);
+        // `publish_new` leaves the temporary as a second link; the file is in place either way, so a temporary that
+        // cannot be removed is said, not turned into a failed write
+        if let Err(e) = std::fs::remove_file(tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("detector: could not remove the temporary file {}: {e}", tmp.display());
+        }
         r
+    }
+}
+
+/// Removes a staged temporary; one that cannot be removed is said, not hidden (a file that is already gone is fine).
+fn remove_temp(tmp: &Path) {
+    if let Err(e) = std::fs::remove_file(tmp)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("detector: could not remove the temporary file {}: {e}", tmp.display());
+    }
+}
+
+/// Stages `bytes` beside `dest` and renames them over it; the temporary does not outlive a failed rename.
+pub(crate) fn stage_and_replace(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = safe_file::stage_private(dest, bytes)?;
+    let r = std::fs::rename(&tmp, dest);
+    if r.is_err() {
+        remove_temp(&tmp);
+    }
+    r
+}
+
+/// Flushes a folder after the renames into it. The result is not reported to the caller (no field says "durable"), so a
+/// flush that failed is said in the log: the files are in place, and may not survive a power cut.
+fn flush_folder(dir: &Path) {
+    if let Err(e) = safe_file::try_sync_dir(dir) {
+        log::warn!("detector: {} could not be flushed, so the files in it may not survive a power cut: {e}", dir.display());
     }
 }
 
@@ -328,7 +376,7 @@ pub(crate) fn write_pair(pair: &Pair, inject: Inject) -> Result<(), WriteFail> {
     let mut temps: Vec<PathBuf> = Vec::new();
     let cleanup = |temps: &[PathBuf]| {
         for t in temps {
-            let _ = std::fs::remove_file(t);
+            remove_temp(t);
         }
     };
     let tmp_det = match step!(inject, StageDetector).and_then(|()| safe_file::stage_private(pair.detector, pair.detector_bytes)) {
@@ -356,10 +404,7 @@ pub(crate) fn write_pair(pair: &Pair, inject: Inject) -> Result<(), WriteFail> {
             Ok(old) => {
                 label_existed = true;
                 let prev = prev_path(lp);
-                let r = step!(inject, CopyPrev).and_then(|()| safe_file::stage_private(&prev, &old)).and_then(|t| {
-                    temps.push(t.clone());
-                    std::fs::rename(&t, &prev)
-                });
+                let r = step!(inject, CopyPrev).and_then(|()| stage_and_replace(&prev, &old));
                 if let Err(e) = r {
                     cleanup(&temps);
                     return Err(fail("could not keep a copy of", lp, &e));
@@ -367,9 +412,10 @@ pub(crate) fn write_pair(pair: &Pair, inject: Inject) -> Result<(), WriteFail> {
             }
             Err(FileError::Missing) => {}
             Err(FileError::Bad(why)) => {
-                // a damaged label file is not copied over the good backup generation; the fit goes on and replaces it
-                log::warn!("detector: {why}");
-                label_existed = true;
+                // the labels are the one file that cannot be rebuilt: an old file that cannot be read is never
+                // replaced without its copy, so nothing is written and the file is left as it is
+                cleanup(&temps);
+                return Err(WriteFail { message: format!("the old label file cannot be read ({why}); it was left as it is"), surviving: Vec::new() });
             }
         }
     }
@@ -385,7 +431,7 @@ pub(crate) fn write_pair(pair: &Pair, inject: Inject) -> Result<(), WriteFail> {
         cleanup(&temps);
         let restored = match (&old_detector, step!(inject, Restore)) {
             (_, Err(re)) => Err(re),
-            (Some(old), Ok(())) => safe_file::stage_private(pair.detector, old).and_then(|t| std::fs::rename(&t, pair.detector)),
+            (Some(old), Ok(())) => stage_and_replace(pair.detector, old),
             (None, Ok(())) => std::fs::remove_file(pair.detector),
         };
         let mut f = fail("could not put in place", lp, &e);
@@ -397,12 +443,12 @@ pub(crate) fn write_pair(pair: &Pair, inject: Inject) -> Result<(), WriteFail> {
     }
     cleanup(&temps);
     if let Some(parent) = pair.detector.parent() {
-        safe_file::sync_dir(parent);
+        flush_folder(parent);
     }
     if let Some((lp, _)) = pair.labels
         && let Some(parent) = lp.parent()
     {
-        safe_file::sync_dir(parent);
+        flush_folder(parent);
     }
     Ok(())
 }

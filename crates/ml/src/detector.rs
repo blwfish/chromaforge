@@ -2,7 +2,7 @@
 //!
 //! A detector is a named linear head on the cached CLIP embeddings: binary logistic regression on standardised
 //! features, `lambda` chosen by a grouped cross-validation, reported by a nested grouped cross-validation (the
-//! exact procedure is the spec's section 4.8, `notes/detectors-spec.md` in the lab repo):
+//! exact procedure is the design's section 4.8):
 //!
 //! - [`group_frames`] puts the labelled frames in bursts (consecutive stated capture times at most [`GAP_SECONDS`]
 //!   apart, a chain at most [`SPAN_SECONDS`] long; frames without a stated time group by folder), the unit the folds
@@ -410,7 +410,8 @@ impl Problem<'_> {
         grad.iter_mut().for_each(|g| *g = 0.0);
         let mut loss = 0.0f64;
         let mut gbias = 0.0f64;
-        for ((row, &pos), &sw) in self.x.chunks_exact(d).zip(self.positive).zip(self.weight) {
+        // (`max(1)`: a zero-width problem has no rows, and `chunks_exact(0)` would panic)
+        for ((row, &pos), &sw) in self.x.chunks_exact(d.max(1)).zip(self.positive).zip(self.weight) {
             let mut z = b;
             for (xv, wv) in row.iter().zip(w) {
                 z += f64::from(*xv) * wv;
@@ -570,6 +571,20 @@ impl Data<'_> {
     }
 }
 
+/// The divisor a standardised column gets: its population sd, or 1 for a column that is (all but) constant, so it is
+/// neither divided by nothing nor blown up. A sd below [`MIN_SCALE`] is "constant"; one at it is kept.
+fn scale_of(sd: f64) -> f32 {
+    if sd < MIN_SCALE { 1.0 } else { sd as f32 }
+}
+
+/// The per-sample weights of the positive and the negative class: inverse class frequency, normalised so the weights
+/// average 1 (`n / 2P` and `n / 2N`; each class then carries half of the total weight). A class that is absent
+/// leaves both at 1.
+fn balanced_weights(positives: usize, negatives: usize) -> (f64, f64) {
+    let n = (positives + negatives) as f64;
+    if positives > 0 && negatives > 0 { (n / (2.0 * positives as f64), n / (2.0 * negatives as f64)) } else { (1.0, 1.0) }
+}
+
 /// Fits one head on the rows `idx` at `lambda`: standardises on those rows only, weights the classes by inverse
 /// frequency (normalised to mean 1), runs L-BFGS from zero. Fewer than one row of either class gives a zero head.
 pub fn fit_head(data: &Data, idx: &[usize], lambda: f64, cancel: &dyn Fn() -> bool) -> Result<(Head, FitInfo), Cancelled> {
@@ -591,13 +606,7 @@ pub fn fit_head(data: &Data, idx: &[usize], lambda: f64, cancel: &dyn Fn() -> bo
             *v += diff * diff;
         }
     }
-    let scale32: Vec<f32> = var
-        .iter()
-        .map(|v| {
-            let sd = (v * inv_n).sqrt();
-            if sd < MIN_SCALE { 1.0 } else { sd as f32 }
-        })
-        .collect();
+    let scale32: Vec<f32> = var.iter().map(|v| scale_of((v * inv_n).sqrt())).collect();
     let mut x = Vec::with_capacity(n.saturating_mul(d));
     let mut positive = Vec::with_capacity(n);
     for &i in idx {
@@ -607,8 +616,7 @@ pub fn fit_head(data: &Data, idx: &[usize], lambda: f64, cancel: &dyn Fn() -> bo
         positive.push(data.positive.get(i).copied().unwrap_or(false));
     }
     let p_count = positive.iter().filter(|p| **p).count();
-    let n_count = n - p_count;
-    let (wp, wn) = if p_count > 0 && n_count > 0 { (n as f64 / (2.0 * p_count as f64), n as f64 / (2.0 * n_count as f64)) } else { (1.0, 1.0) };
+    let (wp, wn) = balanced_weights(p_count, n - p_count);
     let weight: Vec<f64> = positive.iter().map(|p| if *p { wp } else { wn }).collect();
     let problem = Problem { x: &x, d, positive: &positive, weight: &weight };
     let (th, info) = lbfgs(&problem, lambda, cancel)?;
@@ -674,7 +682,7 @@ fn blocks(z: &[f64], positive: &[bool]) -> Vec<(usize, usize)> {
     let mut order: Vec<usize> = (0..z.len().min(positive.len())).collect();
     order.sort_by(|&a, &b| {
         let (za, zb) = (z.get(a).copied().unwrap_or(f64::NEG_INFINITY), z.get(b).copied().unwrap_or(f64::NEG_INFINITY));
-        zb.partial_cmp(&za).unwrap_or(std::cmp::Ordering::Equal)
+        zb.total_cmp(&za)
     });
     let mut out: Vec<(usize, usize)> = Vec::new();
     let mut last: Option<f64> = None;

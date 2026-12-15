@@ -432,8 +432,9 @@ fn separable_data_stops_at_the_iteration_cap_without_panic() {
     let data = Data { features: &features, dim: 1, positive: &positive };
     let idx: Vec<usize> = (0..40).collect();
     let (head, info) = fit_head(&data, &idx, 1e-4, &never).expect("fit");
-    assert!(info.iterations <= MAX_ITERATIONS);
-    assert!(head.weights[0].is_finite() && head.weights[0] > 0.0);
+    // it ended for a stated reason (a tolerance, a stuck line search, or the cap itself), and the weight grew large
+    assert!(info.converged || info.line_search_failed || info.iterations == MAX_ITERATIONS, "{info:?}");
+    assert!(head.weights[0].is_finite() && head.weights[0] > 1.0, "{}", head.weights[0]);
 }
 
 #[test]
@@ -649,11 +650,6 @@ fn low_k_boundaries() {
     }
     for r in 17..=20 {
         assert_eq!(value(&for_r(r).precision_at, "R/4"), Point::Value(1.0), "R {r}");
-    }
-    // ceil: R = 1, 3, 4, 5 give k = 1, 1, 1, 2 at R/4 and 1, 2, 2, 3 at R/2
-    for (r, k4, k2) in [(1usize, 1usize, 1usize), (3, 1, 2), (4, 1, 2), (5, 2, 3)] {
-        assert_eq!((r).div_ceil(4), k4);
-        assert_eq!((r).div_ceil(2), k2);
     }
     // R = 1: the three points name the same k = 1, and each is still keyed by its own name
     let m = for_r(1);
@@ -1134,6 +1130,37 @@ fn group_level_permuted_labels_score_like_a_random_ranking() {
     assert!(mean.expect("mean").abs() <= 3.0 * se, "mean difference {mean:?} (3 se = {})", 3.0 * se);
 }
 
+#[test]
+fn group_level_permuted_labels_score_like_a_random_ranking_with_the_full_lambda_search() {
+    // the same null as above, but with 16 bursts of 7 per class: 112 frames and 16 groups per class, so the plan is not
+    // "small data" and every outer fold picks its lambda by the inner search
+    let dim = 32;
+    let mut diffs = Vec::new();
+    for seed in 0..16u64 {
+        let mut rng = SplitMix64::new(5000 + seed);
+        let structure: Vec<(usize, usize)> = (0..32).map(|g| if g < 16 { (7, 0) } else { (0, 7) }).collect();
+        let shuffled: Vec<(usize, usize)> = sample_indices(32, 32, rng.next_u64()).into_iter().map(|i| structure[i]).collect();
+        let (frames, _) = build(&shuffled, 2, 0.1, seed);
+        let mut features = Vec::new();
+        for _ in 0..frames.len() {
+            let v: Vec<f64> = (0..dim).map(|_| gauss(&mut rng)).collect();
+            features.extend(unit(&v));
+        }
+        let inp = FitInput { seed, ..input(&frames, &features, dim) };
+        let pl = plan(&inp, &Limits::default()).expect("the minimums hold");
+        assert!(!pl.small_data, "the inner search must run");
+        assert_eq!(pl.total_fits(), 114);
+        let out = run(&inp, &pl, &never, &quiet).expect("run");
+        let n = out.report.folds.len() as f64;
+        let observed = out.report.folds.iter().map(|f| f.ap).sum::<f64>() / n;
+        let expected = out.report.folds.iter().map(|f| expected_random_ap(f.positives, f.positives + f.negatives)).sum::<f64>() / n;
+        diffs.push(observed - expected);
+    }
+    let (mean, sd) = mean_sd(&diffs);
+    let se = sd.expect("sd") / (diffs.len() as f64).sqrt();
+    assert!(mean.expect("mean").abs() <= 3.0 * se, "mean difference {mean:?} (3 se = {})", 3.0 * se);
+}
+
 /// Not a pass/fail test: prints how long the Rust fit takes (spec 7, S1: "record the fit time"). Run with
 /// `cargo test -p lcc-ml --release measure_fit_time -- --ignored --nocapture`.
 #[test]
@@ -1170,4 +1197,203 @@ fn a_tie_in_the_lambda_search_goes_to_the_larger_lambda() {
     let out = run(&inp, &pl, &never, &quiet).expect("run");
     assert_eq!(out.head.lambda, 10.0);
     assert_eq!(out.report.lambda, 10.0);
+}
+
+// ----- the weights and the standardiser (spec 4.8)
+
+#[test]
+fn class_weights_are_inverse_frequency_with_half_the_weight_each() {
+    assert_eq!(balanced_weights(30, 10), (40.0 / 60.0, 40.0 / 20.0));
+    assert_eq!(balanced_weights(10, 30), (2.0, 2.0 / 3.0));
+    // equal classes: all ones; a class that is absent leaves both at 1
+    assert_eq!(balanced_weights(20, 20), (1.0, 1.0));
+    assert_eq!(balanced_weights(0, 20), (1.0, 1.0));
+    assert_eq!(balanced_weights(20, 0), (1.0, 1.0));
+    // each class carries half of the total weight, and the weights average 1
+    let (wp, wn) = balanced_weights(7, 93);
+    assert!((wp * 7.0 - 50.0).abs() < 1e-12 && (wn * 93.0 - 50.0).abs() < 1e-12);
+}
+
+#[test]
+fn unequal_classes_fit_a_balanced_head_not_an_unweighted_one() {
+    // every row is the same constant, so after standardising there is nothing to separate by: only the bias moves,
+    // to where the weighted classes balance. Balanced weights put it at 0 (the score of a coin) however the counts
+    // fall; unweighted logistic regression would sit at ln(30/10) for 30 positives and 10 negatives.
+    for (pos, neg) in [(30usize, 10usize), (10, 30), (25, 25)] {
+        let n = pos + neg;
+        let features = vec![0.5f32; n];
+        let positive: Vec<bool> = (0..n).map(|i| i < pos).collect();
+        let data = Data { features: &features, dim: 1, positive: &positive };
+        let idx: Vec<usize> = (0..n).collect();
+        let (head, info) = fit_head(&data, &idx, 1.0, &never).expect("fit");
+        assert!(info.converged, "{info:?}");
+        assert!(head.bias.abs() < 1e-3, "{pos}/{neg}: bias {} is not the balanced 0 (unweighted would be {})", head.bias, (pos as f64 / neg as f64).ln());
+    }
+    // and on separable-ish data the unequal fit differs from a unit-weight fit of the same rows
+    let (x, y, _) = problem_data(40, 3, 21);
+    let skewed: Vec<bool> = y.iter().enumerate().map(|(i, p)| *p && i % 4 == 0).collect();
+    let balanced = balanced_weights(skewed.iter().filter(|p| **p).count(), skewed.iter().filter(|p| !**p).count());
+    assert!(balanced.0 > 1.5 && balanced.1 < 1.0, "{balanced:?}");
+    let w_bal: Vec<f64> = skewed.iter().map(|p| if *p { balanced.0 } else { balanced.1 }).collect();
+    let w_one = vec![1.0; skewed.len()];
+    let (a, _) = lbfgs(&Problem { x: &x, d: 3, positive: &skewed, weight: &w_bal }, 0.1, &never).expect("fit");
+    let (b, _) = lbfgs(&Problem { x: &x, d: 3, positive: &skewed, weight: &w_one }, 0.1, &never).expect("fit");
+    assert!(a.iter().zip(&b).any(|(p, q)| (p - q).abs() > 0.05), "{a:?} vs {b:?}");
+}
+
+#[test]
+fn the_standardiser_uses_the_training_rows_only() {
+    // rows 0..20 are the training side (values around 1); rows 20..40 are wild and must not touch mean or scale
+    let mut features = Vec::new();
+    let mut positive = Vec::new();
+    for i in 0..40usize {
+        let v = if i < 20 { 1.0 + (i % 5) as f32 * 0.5 } else { 1000.0 + i as f32 };
+        features.push(v);
+        positive.push(i % 2 == 0);
+    }
+    let data = Data { features: &features, dim: 1, positive: &positive };
+    let idx: Vec<usize> = (0..20).collect();
+    let (head, _) = fit_head(&data, &idx, 1.0, &never).expect("fit");
+    let train: Vec<f64> = features[..20].iter().map(|v| f64::from(*v)).collect();
+    let mean = train.iter().sum::<f64>() / 20.0;
+    let sd = (train.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / 20.0).sqrt();
+    assert!((f64::from(head.mean[0]) - mean).abs() < 1e-6, "mean {} vs {mean}", head.mean[0]);
+    assert!((f64::from(head.scale[0]) - sd).abs() < 1e-6, "scale {} vs population sd {sd}", head.scale[0]);
+    // the order of `idx` does not matter either
+    let reversed: Vec<usize> = (0..20).rev().collect();
+    let (again, _) = fit_head(&data, &reversed, 1.0, &never).expect("fit");
+    assert!((again.mean[0] - head.mean[0]).abs() < 1e-6 && (again.scale[0] - head.scale[0]).abs() < 1e-6);
+}
+
+#[test]
+fn the_scale_floor_just_below_at_and_above_1e_minus_8() {
+    assert_eq!(scale_of(0.0), 1.0);
+    assert_eq!(scale_of(MIN_SCALE * (1.0 - 1e-9)), 1.0, "just below: a constant column");
+    assert_eq!(scale_of(MIN_SCALE), MIN_SCALE as f32, "at the floor the sd is kept (`<` is the contract)");
+    assert_eq!(scale_of(MIN_SCALE * (1.0 + 1e-9)), (MIN_SCALE * (1.0 + 1e-9)) as f32, "just above");
+    assert_eq!(scale_of(0.25), 0.25);
+}
+
+// ----- ties in the operating points (cutoffs fall between blocks, never inside one)
+
+#[test]
+fn the_precision_at_k_is_linear_inside_a_block_of_ties() {
+    // blocks (items, positives): one positive, then four tied holding two positives, then five negatives
+    let bl = [(1usize, 1usize), (4, 2), (5, 0)];
+    assert_eq!(tp_at(&bl, 1), 1.0);
+    assert_eq!(tp_at(&bl, 2), 1.5);
+    assert_eq!(tp_at(&bl, 3), 2.0);
+    assert_eq!(tp_at(&bl, 5), 3.0, "the end of the block is exact");
+    assert_eq!(tp_at(&bl, 6), 3.0);
+    assert_eq!(tp_at(&bl, 99), 3.0, "past the end: every positive");
+    // through evaluate: R = 3, so precision at R is at k = 3 over a tie: 2 of 3
+    let z = [9.0, 5.0, 5.0, 5.0, 5.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    let y = [true, true, false, true, false, false, false, false, false, false];
+    let m = evaluate(&z, &y, None);
+    assert_eq!(value(&m.precision_at, "R"), Point::LowK, "k = 3 is below LOW_K");
+    // R = 12 so k = 12: a clean top of 6, a tied block of 12 holding 6 positives, then negatives
+    let mut z = vec![50.0; 6];
+    z.extend(vec![10.0; 12]);
+    z.extend((0..20).map(|i| 1.0 - i as f64 * 0.01));
+    let mut y = vec![true; 6];
+    y.extend((0..12).map(|i| i < 6));
+    y.extend(vec![false; 20]);
+    let m = evaluate(&z, &y, None);
+    // k = 12: the 6 sure positives plus half of the 6 in the 12-block-prefix of 6 items: 3 -> 9 of 12
+    assert_eq!(value(&m.precision_at, "R"), Point::Value(0.75));
+}
+
+#[test]
+fn a_tie_is_never_cut_inside_for_recall_at_precision() {
+    // a positive and a negative tied at the top, then a positive: cutoffs are after 2 and after 3 items
+    let z = [3.0, 3.0, 2.0];
+    for y in [[true, false, true], [false, true, true]] {
+        let m = evaluate(&z, &y, None);
+        // precision 0.5 is met after the block (1 of 2): recall counts that, and 2 of 3 after the next
+        assert_eq!(value(&m.recall_at_precision, "0.5"), Point::Value(1.0));
+        // 0.8 is met nowhere: cutting the tie by position would have said recall 0.5 for the first order
+        assert_eq!(value(&m.recall_at_precision, "0.8"), Point::NotReached, "{y:?}");
+    }
+    // untied, the first order does reach 0.8 at rank 1 (that is what the tie rule prevents)
+    let (z, y) = scored(&[true, false, true]);
+    assert_eq!(value(&evaluate(&z, &y, None).recall_at_precision, "0.8"), Point::Value(0.5));
+}
+
+#[test]
+fn a_tie_is_never_cut_inside_for_recall_at_fpr() {
+    // 100 negatives, so 0.01 allows one false positive. Twenty positives, then a block of one positive and two
+    // negatives tied, then 98 negatives. Cutting the tie by position (negative, positive, negative) would let the
+    // positive in at one false positive; the block as a whole costs two, so it is out.
+    let mut z: Vec<f64> = (0..20).map(|i| 1000.0 - i as f64).collect();
+    let mut y = vec![true; 20];
+    z.extend([500.0; 3]);
+    y.extend([false, true, false]);
+    z.extend((0..98).map(|i| 100.0 - i as f64));
+    y.extend(vec![false; 98]);
+    let m = evaluate(&z, &y, None);
+    assert_eq!(m.negatives, 100);
+    assert_eq!(value(&m.recall_at_fpr, "0.01"), Point::Value(20.0 / 21.0));
+    // at 0.1 (ten false positives) the block fits
+    assert_eq!(value(&m.recall_at_fpr, "0.1"), Point::Value(1.0));
+}
+
+#[test]
+fn low_k_at_r_over_2_and_at_r() {
+    let for_r = |r: usize| {
+        let mut labels = vec![true; r];
+        labels.extend(std::iter::repeat_n(false, 200));
+        let (z, y) = scored(&labels);
+        evaluate(&z, &y, None)
+    };
+    // R/2 is k = ceil(R/2): below 5 up to R = 8, a number from R = 9
+    for r in 5..=8 {
+        assert_eq!(value(&for_r(r).precision_at, "R/2"), Point::LowK, "R {r}");
+    }
+    for r in 9..=12 {
+        assert_eq!(value(&for_r(r).precision_at, "R/2"), Point::Value(1.0), "R {r}");
+    }
+    // R is k = R: LowK up to R = 4, a number from R = 5
+    for r in 1..=4 {
+        assert_eq!(value(&for_r(r).precision_at, "R"), Point::LowK, "R {r}");
+    }
+    for r in 5..=8 {
+        assert_eq!(value(&for_r(r).precision_at, "R"), Point::Value(1.0), "R {r}");
+    }
+}
+
+#[test]
+fn the_at_prevalence_figures_use_a_nonzero_false_positive_rate() {
+    // R = 20 and 100 negatives: five negatives, ten positives, ninety-five negatives, then the other ten positives.
+    // At a false-positive rate of 0.1 the best cutoff holds 10 of the 20 positives and is first reached after five
+    // false positives: tpr 0.5, fpr 0.05 (the rate it achieves, not the 0.1 it was allowed).
+    let mut labels = vec![false; 5];
+    labels.extend(vec![true; 10]);
+    labels.extend(vec![false; 95]);
+    labels.extend(vec![true; 10]);
+    let (z, y) = scored(&labels);
+    let m = evaluate(&z, &y, Some(0.05));
+    let (_, v) = m.at_prevalence.as_ref().expect("asked").iter().find(|(n, _)| *n == "0.1").expect("point");
+    let v = v.expect("defined");
+    let flagged = 0.5 * 0.05 + 0.05 * 0.95;
+    assert!((v.flagged_fraction - flagged).abs() < 1e-12, "{}", v.flagged_fraction);
+    assert!((v.precision.expect("flagged some") - 0.5 * 0.05 / flagged).abs() < 1e-12);
+    assert_eq!(value(&m.recall_at_fpr, "0.1"), Point::Value(0.5));
+}
+
+#[test]
+fn nothing_in_the_public_math_panics_on_zero_width_or_nan_input() {
+    // a zero-width problem has no rows; the objective is the bare penalty and does not panic
+    let p = Problem { x: &[], d: 0, positive: &[], weight: &[] };
+    let mut g = vec![0.0; 1];
+    assert!(p.objective(&[0.0], 1.0, &mut g).is_finite());
+    // ties and NaN scores sort without a panic (a NaN is its own block)
+    let z = [1.0, f64::NAN, 1.0, f64::NAN, 0.5];
+    let y = [true, false, false, true, true];
+    let m = evaluate(&z, &y, None);
+    assert!(m.ap.is_finite());
+    assert_eq!(average_precision(&z, &y), m.ap);
+    // a head of no columns scores its bias, a NaN row scores nothing
+    let empty = Head { weights: vec![], bias: 0.5, mean: vec![], scale: vec![], lambda: 1.0 };
+    assert_eq!(empty.score_z(&[]), Some(0.5));
+    assert!(fit_head(&Data { features: &[], dim: 0, positive: &[] }, &[], 1.0, &never).is_ok());
 }

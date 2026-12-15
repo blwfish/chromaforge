@@ -831,6 +831,82 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
     }
 
+    /// The names of the temporaries `stage_private` leaves in `dir`.
+    fn staged_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with('.') && n.ends_with(".tmp"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn stage_private_writes_a_checked_owner_only_temporary_beside_the_destination() {
+        let d = temp("stage-private");
+        let dest = d.join("detector.json");
+        let tmp = stage_private(&dest, b"payload").unwrap();
+        assert_eq!(tmp.parent(), Some(d.as_path()), "beside the destination, so the rename stays on one volume");
+        assert_eq!(fs::read(&tmp).unwrap(), b"payload");
+        assert!(!dest.exists(), "the destination is the caller's to publish");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&tmp).unwrap().permissions().mode() & 0o777, 0o600, "owner-only, whatever the umask");
+        }
+        // an empty payload is a file too, and two stagings of one destination do not collide
+        let empty = stage_private(&dest, b"").unwrap();
+        assert_ne!(empty, tmp);
+        assert_eq!(fs::read(&empty).unwrap(), b"");
+        assert_eq!(staged_in(&d).len(), 2);
+        // the caller renames one into place; replacing an old file keeps nothing of the old content
+        fs::write(&dest, b"old").unwrap();
+        fs::rename(&tmp, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"payload");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn stage_private_leaves_nothing_behind_when_it_fails() {
+        let d = temp("stage-private-fail");
+        let dest = d.join("detector.json");
+        {
+            // a write that fails part-way: the error comes back and the temporary is gone
+            let _guard = fail_writes_after(3);
+            assert!(stage_private(&dest, b"0123456789").is_err());
+        }
+        assert_eq!(staged_in(&d), Vec::<String>::new());
+        // the folder is not there: no file name to stage beside is an error, not a panic
+        assert!(stage_private(&d.join("missing-folder").join("x.json"), b"x").is_err());
+        assert!(stage_private(Path::new(""), b"x").is_err());
+        assert_eq!(staged_in(&d), Vec::<String>::new());
+        // and it works again once the fault is lifted
+        let tmp = stage_private(&dest, b"0123456789").unwrap();
+        assert_eq!(fs::read(&tmp).unwrap(), b"0123456789");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stage_private_refuses_a_destination_that_is_a_symbolic_link() {
+        let d = temp("stage-private-link");
+        let target = d.join("target");
+        fs::write(&target, b"theirs").unwrap();
+        let dest = d.join("detector.json");
+        std::os::unix::fs::symlink(&target, &dest).unwrap();
+        let e = stage_private(&dest, b"mine").unwrap_err();
+        assert!(e.to_string().contains("symbolic link"), "{e}");
+        assert_eq!(fs::read(&target).unwrap(), b"theirs");
+        assert_eq!(staged_in(&d), Vec::<String>::new());
+        // a link to nothing is a link too
+        let dangling = d.join("dangling.json");
+        std::os::unix::fs::symlink(d.join("nowhere"), &dangling).unwrap();
+        assert!(stage_private(&dangling, b"mine").is_err());
+        let _ = fs::remove_dir_all(&d);
+    }
+
     /// One rule for where a clash number goes, and for which numbers are tried (FX-235).
     #[test]
     fn numbered_names_split_at_the_last_dot_and_start_where_asked() {

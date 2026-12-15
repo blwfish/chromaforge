@@ -112,8 +112,8 @@ fn bad(r: Result<DetectorFile, FileError>) -> String {
 fn a_good_detector_and_label_file_round_trip() {
     let d = dir("roundtrip");
     let f = detector("Smoke", 4);
-    write(&d.join("d.json"), &detector_bytes(&f).unwrap());
-    assert_eq!(read_detector(&d.join("d.json")).unwrap(), f);
+    write(&detector_path(&d, "Smoke"), &detector_bytes(&f).unwrap());
+    assert_eq!(read_detector(&detector_path(&d, "Smoke")).unwrap(), f);
     let l = labels("0123abcd");
     write(&d.join("l.json"), &label_bytes(&l).unwrap());
     assert_eq!(read_labels(&d.join("l.json")).unwrap(), l);
@@ -124,7 +124,7 @@ fn a_good_detector_and_label_file_round_trip() {
 fn hostile_detector_files_are_bad_files_not_panics() {
     let d = dir("hostile");
     let good = detector_bytes(&detector("Smoke", 4)).unwrap();
-    let p = d.join("d.json");
+    let p = detector_path(&d, "Smoke");
     // truncated, empty, garbage
     write(&p, &good[..good.len() / 2]);
     bad(read_detector(&p));
@@ -182,6 +182,111 @@ fn hostile_detector_files_are_bad_files_not_panics() {
     f.feature_sets[0].dim = 5000;
     write(&p, &serde_json::to_vec(&f).unwrap());
     bad(read_detector(&p));
+}
+
+#[test]
+fn the_read_caps_at_below_and_above() {
+    let d = dir("caps");
+    // sparse files of a given length: reading one is the cap's business, and its content (zeros) is judged after
+    let sized = |path: &Path, len: u64| {
+        std::fs::File::create(path).unwrap().set_len(len).unwrap();
+    };
+    let p = d.join("detector-x.json");
+    let l = d.join("l.json");
+    let det = |p: &Path| bad(read_detector(p));
+    let lab = |p: &Path| match read_labels(p) {
+        Err(FileError::Bad(w)) => w,
+        other => panic!("{other:?}"),
+    };
+    for (what, path, cap) in [("detector", &p, MAX_DETECTOR_BYTES), ("labels", &l, MAX_LABEL_BYTES)] {
+        let read = |path: &Path| if what == "detector" { det(path) } else { lab(path) };
+        sized(path, cap - 1);
+        let below = read(path);
+        sized(path, cap);
+        let at = read(path);
+        sized(path, cap + 1);
+        let above = read(path);
+        assert!(!below.contains("allowed") && !at.contains("allowed"), "{what}: at and below the cap the file is read and judged on its content: {below} / {at}");
+        assert!(above.contains("allowed"), "{what}: one over is refused for its size: {above}");
+    }
+}
+
+#[test]
+fn the_writers_take_a_file_exactly_at_its_cap_and_refuse_one_byte_more() {
+    let mut f = detector("Smoke", 4);
+    let pad = |n: u64| serde_json::json!({"mean": {}, "pad": "x".repeat(n as usize)});
+    f.report = pad(0);
+    let room = MAX_DETECTOR_BYTES - detector_bytes(&f).unwrap().len() as u64;
+    f.report = pad(room);
+    assert_eq!(detector_bytes(&f).unwrap().len() as u64, MAX_DETECTOR_BYTES, "exactly at the cap is written");
+    f.report = pad(room + 1);
+    assert!(detector_bytes(&f).unwrap_err().contains("cap"));
+    let mut l = labels("0123abcd");
+    let sources = |n: u64| serde_json::json!({"pad": "x".repeat(n as usize)});
+    l.sources = sources(0);
+    let room = MAX_LABEL_BYTES - label_bytes(&l).unwrap().len() as u64;
+    l.sources = sources(room);
+    assert_eq!(label_bytes(&l).unwrap().len() as u64, MAX_LABEL_BYTES);
+    l.sources = sources(room + 1);
+    assert!(label_bytes(&l).unwrap_err().contains("cap"));
+}
+
+#[test]
+fn a_detector_file_must_answer_to_its_own_name_and_say_what_it_was_trained_on() {
+    let d = dir("answers");
+    let name = "Smoke";
+    let good_path = detector_path(&d, name);
+    let write_f = |path: &Path, f: &DetectorFile| write(path, &serde_json::to_vec(f).unwrap());
+    write_f(&good_path, &detector(name, 4));
+    assert!(read_detector(&good_path).is_ok());
+    // the same bytes under another detector's file name, or a hand-made one: refused, and the message says so
+    let copy = detector_path(&d, "Wheels");
+    write_f(&copy, &detector(name, 4));
+    assert!(bad(read_detector(&copy)).contains("named for another detector"));
+    let odd = d.join("detector-smoke.json");
+    write_f(&odd, &detector(name, 4));
+    assert!(bad(read_detector(&odd)).contains("named for another detector"));
+    // a case-only difference in the name is the same detector (the stem is case-folded)
+    let upper = detector_path(&d, "SMOKE");
+    assert_eq!(upper, good_path);
+    // the feature set: its name is `clip`, its tag is not empty
+    let mut f = detector(name, 4);
+    f.feature_sets[0].name = "dino".into();
+    write_f(&good_path, &f);
+    assert!(bad(read_detector(&good_path)).contains("clip"));
+    let mut f = detector(name, 4);
+    f.feature_sets[0].tag = String::new();
+    write_f(&good_path, &f);
+    assert!(bad(read_detector(&good_path)).contains("tag"));
+    // the training ratio is a fraction: 0 and 1 are read, below 0 and above 1 are not
+    for (ratio, ok) in [(0.0, true), (1.0, true), (0.5, true), (-0.0001, false), (1.0001, false), (f64::INFINITY, false)] {
+        let mut f = detector(name, 4);
+        f.training_ratio = ratio;
+        write(&good_path, &serde_json::to_vec(&f).unwrap_or_default());
+        assert_eq!(read_detector(&good_path).is_ok(), ok, "ratio {ratio}");
+    }
+}
+
+#[test]
+fn an_unknown_field_anywhere_in_a_detector_file_is_refused() {
+    let d = dir("nested");
+    let p = detector_path(&d, "Smoke");
+    let good: serde_json::Value = serde_json::to_value(detector("Smoke", 4)).unwrap();
+    for path in ["head", "classCounts"] {
+        let mut v = good.clone();
+        v[path]["surprise"] = serde_json::json!(1);
+        write(&p, &serde_json::to_vec(&v).unwrap());
+        assert!(matches!(read_detector(&p), Err(FileError::Bad(_))), "{path}");
+    }
+    let mut v = good.clone();
+    v["featureSets"][0]["surprise"] = serde_json::json!(1);
+    write(&p, &serde_json::to_vec(&v).unwrap());
+    assert!(matches!(read_detector(&p), Err(FileError::Bad(_))), "featureSets");
+    // while the report is the one place free-form content lives
+    let mut v = good;
+    v["report"]["anything"] = serde_json::json!({"goes": [1, 2]});
+    write(&p, &serde_json::to_vec(&v).unwrap());
+    assert!(read_detector(&p).is_ok());
 }
 
 #[test]
@@ -336,33 +441,122 @@ fn a_failure_at_any_step_of_a_first_time_write_leaves_no_files() {
     }
 }
 
-/// A fixture whose label path is a non-empty folder, so the last step (the labels into place) fails for real.
-fn blocked_labels(tag: &str) -> Fixture {
-    let g = Fixture::new(tag);
+#[test]
+fn a_labels_failure_after_the_detector_went_in_puts_the_old_detector_back() {
+    let g = Fixture::new("rollback");
     write_pair(&g.pair(b"D1", b"L1", false), no_injection()).unwrap();
-    std::fs::remove_file(&g.lab).unwrap();
-    std::fs::create_dir(&g.lab).unwrap();
-    std::fs::write(g.lab.join("keep"), b"x").unwrap();
-    g
+    let err = write_pair(&g.pair(b"D2", b"L2", true), Some(WriteStep::PutLabels)).unwrap_err();
+    assert!(err.message.contains(&g.lab.display().to_string()), "{}", err.message);
+    assert_eq!(std::fs::read(&g.det).unwrap(), b"D1", "the old detector was put back from memory");
+    assert_eq!(std::fs::read(&g.lab).unwrap(), b"L1");
+    assert!(err.surviving.is_empty(), "{err:?}");
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+    // the backup generation the failed overwrite made holds the labels it was about to replace
+    assert_eq!(std::fs::read(prev_path(&g.lab)).unwrap(), b"L1");
 }
 
 #[test]
-fn a_labels_failure_after_the_detector_went_in_puts_the_old_detector_back() {
-    let g = blocked_labels("rollback");
-    let err = write_pair(&g.pair(b"D2", b"L2", true), no_injection()).unwrap_err();
-    assert!(err.message.contains(&g.lab.display().to_string()), "{}", err.message);
-    assert_eq!(std::fs::read(&g.det).unwrap(), b"D1", "the old detector was put back from memory");
+fn a_first_time_write_whose_labels_fail_removes_the_detector_again() {
+    let g = Fixture::new("rollback-first");
+    let err = write_pair(&g.pair(b"D1", b"L1", false), Some(WriteStep::PutLabels)).unwrap_err();
     assert!(err.surviving.is_empty(), "{err:?}");
+    assert!(!g.det.exists() && !g.lab.exists() && !prev_path(&g.lab).exists());
     assert_eq!(temps(&g.root), Vec::<String>::new());
 }
 
 #[test]
 fn a_failed_rollback_names_the_files_that_survive() {
-    let g = blocked_labels("rollback-fails");
-    let err = write_pair(&g.pair(b"D2", b"L2", true), Some(WriteStep::Restore)).unwrap_err();
+    let g = Fixture::new("rollback-fails");
+    write_pair(&g.pair(b"D1", b"L1", false), no_injection()).unwrap();
+    let err = write_pair(&g.pair(b"D2", b"L2", true), Some(WriteStep::PutLabelsThenRestore)).unwrap_err();
     assert!(err.message.contains("could not be put back"), "{}", err.message);
     assert!(err.surviving.contains(&g.det) && err.surviving.contains(&g.lab), "{err:?}");
     assert_eq!(std::fs::read(&g.det).unwrap(), b"D2", "the new detector stays: the caller is told which files to look at");
+    assert_eq!(std::fs::read(&g.lab).unwrap(), b"L1", "the old labels are still there, with their copy");
+    assert_eq!(std::fs::read(prev_path(&g.lab)).unwrap(), b"L1");
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+}
+
+/// An old label file that cannot be read (over the cap here; a mode of 000 below; an I/O error on a network share in
+/// the field) is never replaced without its copy: the write is refused and every file stays as it was.
+#[test]
+fn an_unreadable_old_label_file_refuses_the_write_and_changes_nothing() {
+    let g = Fixture::new("badlabels");
+    write_pair(&g.pair(b"D1", b"L1", false), no_injection()).unwrap();
+    write_pair(&g.pair(b"D2", b"L2", true), no_injection()).unwrap(); // the .prev generation now holds L1
+    // one byte over the read cap (a sparse file: nothing is written for the zeros)
+    std::fs::remove_file(&g.lab).unwrap();
+    std::fs::File::create(&g.lab).unwrap().set_len(MAX_LABEL_BYTES + 1).unwrap();
+    let err = write_pair(&g.pair(b"D3", b"L3", true), no_injection()).unwrap_err();
+    assert!(err.message.contains("cannot be read") && err.message.contains(&g.lab.display().to_string()), "{}", err.message);
+    assert!(err.surviving.is_empty());
+    assert_eq!(std::fs::read(&g.det).unwrap(), b"D2", "the detector was not replaced");
+    assert_eq!(std::fs::read(prev_path(&g.lab)).unwrap(), b"L1", "the backup generation was not touched");
+    assert_eq!(std::fs::metadata(&g.lab).unwrap().len(), MAX_LABEL_BYTES + 1, "the old label file was left as it was");
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+    // and with the detector new: no detector is left without its labels
+    std::fs::remove_file(&g.det).unwrap();
+    let err = write_pair(&g.pair(b"D4", b"L4", false), no_injection()).unwrap_err();
+    assert!(err.message.contains("cannot be read"), "{}", err.message);
+    assert!(!g.det.exists());
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_label_file_nobody_may_read_refuses_the_write() {
+    use std::os::unix::fs::PermissionsExt;
+    let g = Fixture::new("modezero");
+    write_pair(&g.pair(b"D1", b"L1", false), no_injection()).unwrap();
+    std::fs::set_permissions(&g.lab, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&g.lab).is_ok();
+    let r = write_pair(&g.pair(b"D2", b"L2", true), no_injection());
+    std::fs::set_permissions(&g.lab, std::fs::Permissions::from_mode(0o600)).unwrap();
+    if readable {
+        lcc_testkit::skip!(System, "a file of mode 000 can be read (running as root?)");
+        return;
+    }
+    assert!(r.unwrap_err().message.contains("cannot be read"));
+    assert_eq!(std::fs::read(&g.det).unwrap(), b"D1");
+    assert_eq!(std::fs::read(&g.lab).unwrap(), b"L1");
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+}
+
+#[test]
+fn a_folder_where_the_old_label_file_should_be_refuses_the_write_too() {
+    let g = Fixture::new("labelsdir");
+    write_pair(&g.pair(b"D1", b"L1", false), no_injection()).unwrap();
+    std::fs::remove_file(&g.lab).unwrap();
+    std::fs::create_dir(&g.lab).unwrap();
+    std::fs::write(g.lab.join("keep"), b"x").unwrap();
+    let err = write_pair(&g.pair(b"D2", b"L2", true), no_injection()).unwrap_err();
+    assert!(err.message.contains("cannot be read"), "{}", err.message);
+    assert_eq!(std::fs::read(&g.det).unwrap(), b"D1", "the old detector stays");
+    assert_eq!(std::fs::read(g.lab.join("keep")).unwrap(), b"x");
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_at_the_label_destination_is_never_written_through() {
+    // a link to a file elsewhere with no old pair: the first write refuses, the target is untouched
+    let g = Fixture::new("labellink");
+    let target = g.root.join("target.json");
+    write(&target, b"theirs");
+    std::fs::create_dir_all(g.lab.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, &g.lab).unwrap();
+    assert!(write_pair(&g.pair(b"D1", b"L1", false), no_injection()).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    assert!(!g.det.exists());
+    assert_eq!(temps(&g.root), Vec::<String>::new());
+    // and a link in the detector's place with `overwrite: false` is refused, not replaced
+    let g = Fixture::new("detlink");
+    let target = g.root.join("target.json");
+    write(&target, b"theirs");
+    std::os::unix::fs::symlink(&target, &g.det).unwrap();
+    assert!(write_pair(&Pair { detector: &g.det, detector_bytes: b"D1", labels: None, overwrite: false }, no_injection()).is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"theirs");
+    assert!(std::fs::symlink_metadata(&g.det).unwrap().file_type().is_symlink());
     assert_eq!(temps(&g.root), Vec::<String>::new());
 }
 
