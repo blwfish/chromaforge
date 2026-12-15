@@ -160,22 +160,32 @@ fn a_ranked_view_is_not_any_collections_custom_order() {
 }
 
 #[test]
-fn recently_added_keeps_its_own_order() {
+fn recently_added_keeps_its_own_order_and_its_collapsed_stacks() {
     let mut s = demo();
     s.source = LibrarySource::RecentlyAdded;
+    let ids = s.visible_cloned();
+    let stacked: Vec<u64> = ids.iter().take(3).map(|p| p.0).collect();
+    s.execute("stack.group", &json!({"ids": stacked, "collapsed": true})).unwrap();
+    let own_order = s.visible_cloned();
+    assert_eq!(own_order.iter().filter(|p| stacked.contains(&p.0)).count(), 1, "collapsed: one member shows");
     let list = ranking(&mut s, 6);
-    s.show_ranked(list.clone());
-    // the grid groups by import day: the rank sort is not applied there (the command says so: `rankHonoured`)
+    let mut with_stack = list.clone();
+    with_stack.extend(stacked.iter().map(|i| PhotoId(*i)));
+    s.show_ranked(with_stack);
+    // the grid groups by import day: the rank sort is not applied there (the command says so: `rankHonoured`),
+    // and since the rank did not reorder anything, the stack stays collapsed as it is in every other view
     let shown = s.visible_cloned();
-    assert_eq!(shown.len(), list.len());
+    assert_eq!(shown.iter().filter(|p| stacked.contains(&p.0)).count(), 1, "the stack is still collapsed");
+    assert!(s.filter.ordered_only, "the flag is on, the order simply is the source's own");
 }
 
 #[test]
-fn a_ranked_view_is_one_undoable_view_step() {
+fn a_list_set_through_a_command_is_one_undoable_view_step() {
+    // (the ranked view made by `detector.show` itself, its undo and its redo, are in `tests_ml_detect`, which has the
+    // detector to run; this is the plain `only` list through the command runner, which `show` shares)
     let mut s = demo();
     let before = s.visible_cloned();
     let list = ranking(&mut s, 5);
-    // `show_ranked` is the Session method the command calls; the step is recorded by the command runner
     s.execute("library.filter", &json!({"only": list.iter().map(|p| p.0).collect::<Vec<_>>()})).unwrap();
     assert_eq!(s.visible_cloned().len(), 5);
     s.execute("edit.undo", &json!({})).unwrap();

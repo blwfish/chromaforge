@@ -69,6 +69,9 @@ pub enum DetectorFault {
     NothingToShow,
     NoResult,
     CommitFailed,
+    /// The shared embedding index cannot be used for a fit or an apply: no store is loaded, or a stored vector has
+    /// the wrong size or is not a finite number (clear the index and index again).
+    BadIndex,
 }
 
 impl DetectorFault {
@@ -101,6 +104,7 @@ impl DetectorFault {
             Self::NothingToShow => "NothingToShow",
             Self::NoResult => "NoResult",
             Self::CommitFailed => "CommitFailed",
+            Self::BadIndex => "BadIndex",
         }
     }
 }

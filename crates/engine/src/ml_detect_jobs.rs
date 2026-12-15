@@ -378,9 +378,9 @@ struct FitRequest {
 fn refusal_to_out(r: Refusal, pos: &ClassTally, neg: &ClassTally) -> Out {
     let counts = json!({"positives": pos.json(), "negatives": neg.json()});
     match r {
-        Refusal::BadShape(m) => refuse(DetectorFault::BadParams, m),
+        Refusal::BadShape(m) => refuse(DetectorFault::BadIndex, format!("the stored vectors do not fit together: {m}; clear the index and index again")),
         Refusal::NonFinite { frames } => {
-            refuse(DetectorFault::BadParams, format!("{frames} stored vectors are not finite numbers; clear the index and index again"))
+            refuse(DetectorFault::BadIndex, format!("{frames} stored vectors are not finite numbers; clear the index and index again"))
         }
         Refusal::TooLarge { frames, values } => refuse_with(
             DetectorFault::ScopeTooLarge,
@@ -436,6 +436,8 @@ struct FitJob {
     panic: bool,
     #[cfg(test)]
     ponr_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    #[cfg(test)]
+    mid_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
 }
 
 fn fit_report(job: &FitJob, out: &det::Output, labels_saved: bool) -> (Value, Vec<DetectorWarning>) {
@@ -483,7 +485,7 @@ impl Session {
     /// Starts the fit job for a resolved request (the synchronous checks are done): plan, snapshot, submit.
     fn detect_start_fit(&mut self, req: FitRequest) -> Result<Value, Out> {
         let cmd = req.cmd;
-        let FitRequest { name, positives, negatives, sources, shortfall, seed, prevalence, restricted, overwrite, wait, started, kind, .. } = req;
+        let FitRequest { name, mut positives, mut negatives, sources, shortfall, seed, prevalence, restricted, overwrite, wait, started, kind, .. } = req;
         let cap = self.ml.detect.limits.fit.max_frames;
         let named = positives.tally.requested.saturating_add(negatives.tally.requested);
         if named > cap {
@@ -496,19 +498,29 @@ impl Session {
         let active = self.detect_active(cmd)?;
         let dim = active.manifest.embed_dim as usize;
         let models = self.detect_models_dir()?;
-        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::NoResult, "the embedding store is not loaded")) };
+        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::BadIndex, "the embedding store is not loaded")) };
         // frames in photo-id order within the class, positives first: the same labels always give the same rows
         let mut frames = Vec::with_capacity(positives.train.len() + negatives.train.len());
         let mut features: Vec<f32> = Vec::with_capacity((positives.train.len() + negatives.train.len()).saturating_mul(dim));
-        for (positive, set) in [(true, &positives), (false, &negatives)] {
+        // (a stored row of another size than the model's is left out and counted `notIndexed`, as a missing one is)
+        let mut unusable = [0usize; 2];
+        for (slot, (positive, set)) in [(true, &positives), (false, &negatives)].into_iter().enumerate() {
             for &(id, fp) in &set.train {
-                let (Some(p), Some(row)) = (self.catalog.photo(PhotoId(id)), store.get(id, fp)) else { continue };
+                let (Some(p), Some(row)) = (self.catalog.photo(PhotoId(id)), store.get(id, fp)) else {
+                    unusable[slot] += 1;
+                    continue;
+                };
                 if row.len() != dim {
+                    unusable[slot] += 1;
                     continue;
                 }
                 frames.push(Frame { id, time: stated_secs(p), folder: folder_key_of(p), positive });
                 features.extend_from_slice(row);
             }
+        }
+        for (set, n) in [(&mut positives, unusable[0]), (&mut negatives, unusable[1])] {
+            set.tally.featurised = set.tally.featurised.saturating_sub(n);
+            set.tally.not_indexed = set.tally.not_indexed.saturating_add(n);
         }
         let input = FitInput { frames: &frames, features: &features, dim, seed, prevalence };
         let plan = det::plan(&input, &self.ml.detect.limits.fit).map_err(|r| refusal_to_out(r, &positives.tally, &negatives.tally))?;
@@ -563,6 +575,8 @@ impl Session {
             panic: std::mem::take(&mut self.ml.detect.seams.panic_in_job),
             #[cfg(test)]
             ponr_gate: self.ml.detect.seams.ponr_gate.take(),
+            #[cfg(test)]
+            mid_gate: self.ml.detect.seams.mid_fit_gate.take(),
         };
         let (mut rec, guard, row_cancel, progress, started_flag) = self.detect_new_record(kind, &name, &active.tag, total);
         rec.counts = counts;
@@ -584,6 +598,15 @@ impl Session {
                 progress.done.store(done as u64, Ordering::Relaxed);
                 progress.total.store(total as u64, Ordering::Relaxed);
                 handle.progress(done as u64, total as u64);
+                // (a test holds the fit here, part-way through, so a cancel certainly arrives while it runs)
+                #[cfg(test)]
+                if let Some((reached, release)) = &fit.mid_gate
+                    && !reached.swap(true, Ordering::SeqCst)
+                {
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
             };
             let out = match det::run(&input, &fit.plan, &cancelled, &progress_cb) {
                 Ok(o) => o,
@@ -677,9 +700,10 @@ impl Session {
                 format!("a detector named `{name}` exists; give `overwrite: true` to replace it (its labels are kept as a backup)"),
             ));
         }
-        let restricted = match (restricted_arg, exists) {
-            (Some(b), _) => b,
-            (None, true) => match files::read_detector(&path) {
+        // the old file is read even when `restricted` is given, so an unreadable one is refused now and not
+        // after the whole fit (the write would refuse it then)
+        let old_restricted = if exists {
+            match files::read_detector(&path) {
                 Ok(old) => old.restricted,
                 Err(files::FileError::Bad(why)) => {
                     return Err(refuse(
@@ -688,10 +712,12 @@ impl Session {
                     ));
                 }
                 Err(files::FileError::Missing) => false,
-            },
-            (None, false) => false,
+            }
+        } else {
+            false
         };
-        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::NoResult, "the embedding store is not loaded")) };
+        let restricted = restricted_arg.unwrap_or(old_restricted);
+        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::BadIndex, "the embedding store is not loaded")) };
         // positives first (the random negatives are drawn away from them)
         let pos_named = self.detect_named(pos_src, "positives", false, &HashSet::new(), seed, store, C)?;
         let pos_ids: HashSet<u64> = pos_named.ids.iter().copied().collect();
@@ -791,7 +817,7 @@ impl Session {
             ));
         }
         let seed = seed_arg.unwrap_or(old.seed);
-        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::NoResult, "the embedding store is not loaded")) };
+        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::BadIndex, "the embedding store is not loaded")) };
         let mut stored: HashMap<u64, u64> = HashMap::new();
         let mut pos_ids: Vec<u64> = labels
             .positives
@@ -971,7 +997,7 @@ impl Session {
             ));
         }
         let base_set: Option<HashSet<u64>> = base.as_ref().filter(|_| scope.ids.is_some()).map(|b| b.iter().map(|i| i.0).collect());
-        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::NoResult, "the embedding store is not loaded")) };
+        let Some(store) = self.ml.store.as_ref() else { return Err(refuse(DetectorFault::BadIndex, "the embedding store is not loaded")) };
         let dim = file.head.dim();
         let mut seen: HashSet<u64> = HashSet::new();
         let (mut ids, mut features) = (Vec::new(), Vec::new());
@@ -1032,7 +1058,6 @@ impl Session {
         };
         let (mut rec, guard, row_cancel, progress, started_flag) = self.detect_new_record(Kind::Apply, &name, &active.tag, total);
         rec.counts = counts;
-        rec.labels_known = trained.is_some();
         let key = rec.key.clone();
         let handle = guard.handle();
         let queued = Job::new(key, move |ctx: &Ctx| -> Result<DetectOutput, JobError> {
@@ -1045,7 +1070,7 @@ impl Session {
             }
             let d = job.head.dim();
             let mut ranked: Vec<Ranked> = Vec::with_capacity(job.ids.len());
-            let mut excluded = 0usize;
+            let (mut excluded, mut unscorable) = (0usize, 0usize);
             for (i, (id, row)) in job.ids.iter().zip(job.features.chunks_exact(d.max(1))).enumerate() {
                 if i % PROGRESS_EVERY == 0 {
                     if cancelled() {
@@ -1059,7 +1084,10 @@ impl Session {
                     excluded += 1;
                     continue;
                 }
-                let Some(z) = job.head.score_z(row) else { continue };
+                let Some(z) = job.head.score_z(row) else {
+                    unscorable += 1;
+                    continue;
+                };
                 ranked.push(Ranked { id: PhotoId(*id), z, trained: flag.map(|f| f.0), near_trained: flag.map(|f| f.1) });
             }
             ranked.sort_by(|a, b| b.z.total_cmp(&a.z).then(a.id.cmp(&b.id)));
@@ -1068,6 +1096,7 @@ impl Session {
             Ok(DetectOutput::Apply(Box::new(ApplyDone {
                 ranked,
                 excluded_trained: (job.exclude_trained && job.flags.is_some()).then_some(excluded),
+                unscorable,
             })))
         })
         .priority(Priority::Interactive);

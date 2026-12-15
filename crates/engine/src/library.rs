@@ -938,6 +938,9 @@ impl Session {
         // what names albums and photos by number means others in another library: no filter
         // (as after a restart; the view file keeps none), no target album, no photo come from
         self.filter = Default::default();
+        // the remembered filters name albums, folders and photos of the library just left (a ranking
+        // keeps photo ids), so they must not resurface under the same source key here
+        self.source_filters.clear();
         self.shelved_filter = None;
         self.target_album = None;
         self.previous_active = None;

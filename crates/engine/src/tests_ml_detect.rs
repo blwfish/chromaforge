@@ -36,6 +36,8 @@ pub(super) struct Fx {
     pub lib: PathBuf,
     next: u64,
     rng: SplitMix64,
+    /// The folder the next photos are in (their file paths start with it).
+    pub folder: String,
 }
 
 /// One burst to add: its class, its frames, its start (seconds since the epoch) and whether to embed it.
@@ -62,7 +64,7 @@ impl Fx {
         s.open_library(&lib, false).unwrap();
         s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
         s.ml_attach_store().unwrap();
-        Fx { s, models, lib, dir, next: 1, rng: SplitMix64::new(77) }
+        Fx { s, models, lib, dir, next: 1, rng: SplitMix64::new(77), folder: "/lib".into() }
     }
 
     /// Adds the bursts (one commit) and returns each burst's photo ids. Embeds the ones asked for.
@@ -78,7 +80,7 @@ impl Fx {
                 let secs = b.start + i as i64;
                 let captured = chrono::DateTime::from_timestamp(secs, 0).unwrap().format("%Y-%m-%dT%H:%M:%S").to_string();
                 let name = format!("p{id}.jpg");
-                let photo = Photo::new(PhotoId(id), Source::File { path: format!("/lib/{name}") }, &name, "JPEG", 16, 16, "2026-01-01T00:00:00");
+                let photo = Photo::new(PhotoId(id), Source::File { path: format!("{}/{name}", self.folder) }, &name, "JPEG", 16, 16, "2026-01-01T00:00:00");
                 if b.embed {
                     let fp = super::super::photo_fingerprint(&photo);
                     embeds.push((id, fp, class_vector(b.positive, &mut self.rng, 0.1)));
@@ -209,7 +211,7 @@ fn an_in_memory_library_fits_without_a_label_file() {
     let mut s = Session::new();
     s.ml_models_dir = Some(models.clone());
     s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
-    let mut fx = Fx { s, models, lib: dir.join("none"), dir, next: 1, rng: SplitMix64::new(3) };
+    let mut fx = Fx { s, models, lib: dir.join("none"), dir, next: 1, rng: SplitMix64::new(3), folder: "/lib".into() };
     fx.s.ml_attach_store().unwrap();
     let (pos, neg) = fx.labelled(12, 10);
     let st = fx.fit("Mem", &pos, &neg);
@@ -909,7 +911,7 @@ fn applied(fx: &mut Fx, name: &str) -> (Vec<u64>, Vec<u64>, u64) {
 #[test]
 fn show_is_a_view_in_rank_order_and_writes_nothing() {
     let mut fx = Fx::new("show");
-    let (pos, _neg, _job) = applied(&mut fx, "V");
+    let (pos, neg, _job) = applied(&mut fx, "V");
     for key in ["captureDate", "rating", "fileName"] {
         fx.run("library.sort", json!({"key": key}));
         let (undo_before, revision) = (fx.s.undo.len(), fx.s.catalog.revision);
@@ -937,22 +939,28 @@ fn show_is_a_view_in_rank_order_and_writes_nothing() {
     // a second show replaces the list; undo restores the previous order, redo the ranked one
     let before = fx.s.visible_cloned();
     fx.run("detector.show", json!({"top": 7}));
-    assert_eq!(fx.s.visible_cloned().len(), 7);
+    let top7 = fx.s.visible_cloned();
+    assert_eq!(top7.len(), 7);
     fx.run("edit.undo", json!({}));
     assert_eq!(fx.s.visible_cloned(), before);
     fx.run("edit.redo", json!({}));
-    assert_eq!(fx.s.visible_cloned().len(), 7);
+    assert_eq!(fx.s.visible_cloned(), top7, "redo brings back the same photos in the same order");
     // a later index does not overwrite the list; clear ends it
     fx.run("library.clearFilter", json!({}));
     assert_eq!(fx.s.visible_cloned().len(), 240);
     // minScore
     let r = fx.run("detector.show", json!({"minScore": 0.5}));
     assert_eq!(r["matched"], 120, "{r}");
-    // an empty match is NothingToShow and changes no view
-    let r = fx.run("detector.show", json!({"minScore": 0.999999999999}));
-    if r["refused"] == true {
-        assert_eq!(r["fault"], "NothingToShow");
-    }
+    // an empty match is NothingToShow and changes no view: the negatives all score far below 0.99
+    fx.run("detector.apply", json!({"name": "V", "ids": &neg, "wait": true}));
+    fx.run("library.clearFilter", json!({}));
+    let (list, view_steps) = (fx.s.visible_cloned(), fx.s.undo.len());
+    let r = fx.run("detector.show", json!({"minScore": 0.99}));
+    assert_eq!(r["refused"], true, "{r}");
+    assert_eq!(r["fault"], "NothingToShow");
+    assert_eq!(fx.s.visible_cloned(), list, "the view is as it was");
+    assert_eq!(fx.s.undo.len(), view_steps);
+    assert!(!fx.s.filter.ordered_only);
 }
 
 #[test]
@@ -979,15 +987,88 @@ fn show_reports_what_hides_the_ranked_photos_and_a_discarded_result_leaves_the_v
 }
 
 #[test]
-fn show_boundaries_at_4999_5000_5001_and_20000() {
+fn show_caps_at_4999_5000_5001_and_the_ceiling_is_20000() {
     let mut fx = Fx::new("showcap");
-    let (_p, _n, _j) = applied(&mut fx, "V");
-    // the default cap of 5,000 on a held list of 240: top == matched, matched + 1
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Big", &pos, &neg);
+    // 4,800 more embedded photos, none of them labelled: 5,040 in all
+    let extra = fx.bursts(&[Burst { positive: true, frames: 4_800, start: 2_000_000_000, embed: true, dated: false }]).remove(0);
+    let everyone = [all(&pos, &neg), extra].concat();
+    assert_eq!(everyone.len(), 5_040);
+    for (n, returned, truncated) in [(4_999usize, 4_999usize, false), (5_000, 5_000, false), (5_001, 5_000, true)] {
+        let st = fx.run("detector.apply", json!({"name": "Big", "ids": &everyone[..n], "wait": true}));
+        assert_eq!(st["state"], "done", "{n}: {st}");
+        let r = fx.run("detector.show", json!({}));
+        assert_eq!((r["matched"].as_u64().unwrap(), r["returned"].as_u64().unwrap(), r["truncated"].as_bool().unwrap()), (n as u64, returned as u64, truncated), "{r}");
+        assert_eq!(r["visibleCount"], returned as u64, "{r}");
+        assert_eq!(fx.s.filter.only.len(), returned);
+        assert_eq!(fx.s.visible_cloned().len(), returned);
+    }
+    // an explicit `top` goes past the default up to the ceiling: 20,000 is accepted, 20,001 and 0 are command errors
+    let r = fx.run("detector.show", json!({"top": 20_000}));
+    assert_eq!((r["returned"].as_u64().unwrap(), r["truncated"].as_bool().unwrap()), (5_001, false), "{r}");
+    let before = fx.s.filter.clone();
+    for bad in [20_001u64, 0, 1_000_000] {
+        assert!(fx.s.execute("detector.show", &json!({"top": bad})).is_err(), "top {bad}");
+    }
+    assert_eq!(fx.s.filter, before, "a refused show changes nothing");
+    // and on a small list: top at, below and above the held count
+    let st = fx.run("detector.apply", json!({"name": "Big", "ids": &everyone[..240], "wait": true}));
+    assert_eq!(st["state"], "done");
     for (top, truncated) in [(239usize, true), (240, false), (241, false), (1, true)] {
         let r = fx.run("detector.show", json!({"top": top}));
         assert_eq!((r["returned"].as_u64().unwrap(), r["truncated"].as_bool().unwrap()), (top.min(240) as u64, truncated), "{top}: {r}");
     }
-    assert_eq!(fx.run("detector.show", json!({"top": 20000}))["refused"], false);
+}
+
+#[test]
+fn show_leaves_the_selection_and_ends_a_semantic_search_with_its_cached_query() {
+    let mut fx = Fx::new("showsel");
+    let (pos, _neg, _job) = applied(&mut fx, "V");
+    fx.run("library.select", json!({"ids": [pos[3], pos[4]], "active": pos[4]}));
+    let sel = (fx.s.selection.ids.clone(), fx.s.selection.active);
+    fx.s.filter.semantic = Some("smoke".into());
+    fx.s.ml.last_query = Some(crate::ml::CachedQuery { text: "smoke".into(), tag: "t".into(), vec: vec![1.0, 0.0, 0.0, 0.0], top_k: 10, threshold: 0.0 });
+    fx.run("detector.show", json!({"top": 50}));
+    assert!(fx.s.filter.semantic.is_none() && fx.s.ml.last_query.is_none(), "the search and its cache are gone, so an index run cannot refresh the list");
+    assert_eq!((fx.s.selection.ids.clone(), fx.s.selection.active), sel, "the selection is not touched by show");
+    assert!(fx.s.filter.ordered_only);
+}
+
+#[test]
+fn the_rank_is_honoured_by_each_source_that_follows_it_and_not_by_a_published_collection() {
+    use crate::LibrarySource as S;
+    let mut fx = Fx::new("honoured");
+    let (pos, neg, _job) = applied(&mut fx, "V");
+    // a folder of the library: the list in its own order
+    fx.run("library.source", json!({"kind": "libraryFolder", "path": "/lib"}));
+    let r = fx.run("detector.show", json!({"top": 30}));
+    assert_eq!((r["rankHonoured"].clone(), r["sourceRestricts"].clone(), r["visibleCount"].clone()), (json!(true), json!(true), json!(30)), "{r}");
+    assert_eq!(fx.s.visible_cloned(), fx.s.filter.only, "a library folder shows the rank order");
+    // an ordinary collection, and the sources the grid does not re-sort
+    fx.run("library.select", json!({"ids": &pos[..5], "active": pos[0]}));
+    let album = fx.run("album.create", json!({"name": "Plain", "addSelected": true}))["id"].as_u64().unwrap();
+    fx.run("library.source", json!({"kind": "album", "id": album}));
+    let r = fx.run("detector.show", json!({}));
+    assert_eq!(r["rankHonoured"], true, "{r}");
+    for source in [S::Memories, S::Folder, S::Picks, S::All] {
+        fx.s.source = source;
+        assert_eq!(fx.run("detector.show", json!({"top": 5}))["rankHonoured"], true, "{source:?}");
+    }
+    fx.s.source = S::RecentlyAdded;
+    assert_eq!(fx.run("detector.show", json!({"top": 5}))["rankHonoured"], false, "Recently Added keeps its import order");
+    // a published collection keeps its sections (new, modified, published)
+    fx.run("library.source", json!({"kind": "all"}));
+    let dir = fx.dir.join("published");
+    std::fs::create_dir_all(&dir).unwrap();
+    let svc = fx.run("publish.createService", json!({"kind": "hardDrive", "name": "Disk", "dir": dir.to_string_lossy()}));
+    fx.run("library.select", json!({"ids": &neg[..5], "active": neg[0]}));
+    let published = fx.run("publish.createCollection", json!({"service": svc["id"], "name": "Web", "addSelected": true}));
+    let coll = published["collection"].as_u64().or_else(|| published["id"].as_u64()).expect("the published collection's id");
+    fx.run("library.source", json!({"kind": "album", "id": coll}));
+    let r = fx.run("detector.show", json!({"top": 5}));
+    assert_eq!(r["rankHonoured"], false, "{r}");
+    assert!(r["message"].as_str().unwrap().contains("own order"), "{r}");
 }
 
 #[test]
@@ -1075,7 +1156,7 @@ fn commit_and_show_are_scoped_by_their_flags_in_the_journal() {
 #[test]
 fn nothing_is_written_by_read_only_commands_and_the_shared_queue_is_left_alone() {
     let mut fx = Fx::new("writes");
-    let (pos, neg, job) = applied(&mut fx, "Wr");
+    let (pos, _neg, job) = applied(&mut fx, "Wr");
     let snapshot = |fx: &Fx| -> Vec<(String, u64)> {
         let mut v = Vec::new();
         for d in [fx.models.clone(), fx.lib.clone(), fx.lib.join("detector-labels")] {
@@ -1113,7 +1194,6 @@ fn nothing_is_written_by_read_only_commands_and_the_shared_queue_is_left_alone()
     assert!(fx.s.ml.queue.as_ref().unwrap().status().done >= 1);
     let finished_still_there = fx.s.ml.queue.as_ref().unwrap().drain();
     assert_eq!(finished_still_there.len(), 1, "the shared queue's result was not drained by a detector command");
-    let _ = neg;
 }
 
 #[test]
@@ -1130,16 +1210,21 @@ fn remembered_per_source_filters_follow_a_source_switch_and_do_not_outlive_their
     fx.run("library.source", json!({"kind": "all"}));
     assert!(fx.s.filter.ordered_only);
     assert_eq!(fx.s.visible_cloned(), shown);
-    // leave the source with the ranking remembered, then open another library whose photo ids collide with it
+    // rank on a source other than the one a fresh library starts on, and leave it: the ranking is now
+    // remembered under that source's key, which nothing in the other library overwrites on its first switch
     fx.run("library.source", json!({"kind": "recentlyAdded"}));
+    fx.run("detector.show", json!({"top": 5}));
+    assert!(fx.s.filter.ordered_only);
+    fx.run("library.source", json!({"kind": "all"}));
+    assert!(fx.s.source_filters.get("RecentlyAdded").is_some_and(|f| f.ordered_only), "the ranking is remembered under the source it was left from");
     let other = fx.dir.join("lib2");
     fx.s.open_library(&other, false).unwrap();
     fx.s.ml_attach_store().unwrap();
+    assert!(fx.s.source_filters.is_empty(), "opening a library forgets the last one's remembered filters");
     let ids = fx.bursts(&[Burst { positive: true, frames: 8, start: 1_800_000_000, embed: false, dated: true }]).remove(0);
     fx.s.remember_filters = true;
     fx.s.lock_filters = false;
     fx.run("library.source", json!({"kind": "recentlyAdded"}));
-    fx.run("library.source", json!({"kind": "all"}));
     assert_eq!(fx.s.filter, Filter::default(), "the old library's ranking must not resurface");
     assert_eq!(fx.s.visible_cloned().len(), ids.len());
 }
@@ -1191,4 +1276,293 @@ fn a_prevalence_adds_the_deployment_figures_and_their_caveat() {
     assert!(plain["result"].get("atPrevalenceNote").is_none() && plain["result"]["folds"][0].get("atPrevalence").is_none());
     assert_eq!(st["result"]["grouping"], "burst");
     assert!(st["result"]["shootDays"]["positive"].as_u64().unwrap() >= 1);
+}
+
+// ----- commit's remaining refusals, status paging, and the source families (review fix list 13)
+
+fn tag(fx: &mut Fx, ids: &[u64], keyword: &str) {
+    let ops: Vec<Op> = ids
+        .iter()
+        .map(|id| {
+            let mut meta = fx.s.catalog.photo(PhotoId(*id)).unwrap().meta.clone();
+            meta.keywords.push(keyword.to_string());
+            Op::SetMeta { id: PhotoId(*id), meta: Box::new(meta) }
+        })
+        .collect();
+    fx.s.commit("tag", Op::Batch { ops }).unwrap();
+}
+
+#[test]
+fn a_keywords_only_commit_that_writes_nothing_is_nothing_to_commit() {
+    let mut fx = Fx::new("emptybatch");
+    let (_pos, neg, _job) = applied(&mut fx, "E");
+    // the negatives all score far below the tier: no photo gets a keyword, and no album was asked for
+    fx.run("detector.apply", json!({"name": "E", "ids": &neg, "wait": true}));
+    let (revision, steps) = (fx.s.catalog.revision, fx.s.undo.len());
+    let tiers = json!({"tiers": [{"minScore": 0.9, "keyword": "high"}]});
+    let e = fx.s.execute("detector.commit", &json!({"keywords": tiers})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Detector(DetectorFault::NothingToCommit), "{e}");
+    assert_eq!((fx.s.catalog.revision, fx.s.undo.len()), (revision, steps), "no empty batch, no undo step");
+    // the same photos tagged once already: the second commit changes nothing
+    fx.run("detector.apply", json!({"name": "E", "ids": &neg, "wait": true}));
+    let low = json!({"tiers": [{"minScore": 0.0001, "keyword": "any"}]});
+    let first = fx.run("detector.commit", json!({"keywords": low, "top": 3}));
+    assert_eq!(first["keywordsWritten"], 3, "{first}");
+    let steps = fx.s.undo.len();
+    let e = fx.s.execute("detector.commit", &json!({"keywords": low, "top": 3})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Detector(DetectorFault::NothingToCommit), "{e}");
+    assert_eq!(fx.s.undo.len(), steps);
+}
+
+#[test]
+fn a_commit_the_catalog_refuses_is_commit_failed_and_changes_nothing() {
+    let mut fx = Fx::new("commitfail");
+    let (_pos, _neg, _job) = applied(&mut fx, "F");
+    let (revision, steps) = (fx.s.catalog.revision, fx.s.undo.len());
+    fx.s.ml.detect.seams.fail_commit = true;
+    let e = fx.s.execute("detector.commit", &json!({"into": {"album": "Nope"}})).unwrap_err();
+    assert_eq!(e.kind(), crate::ErrorKind::Detector(DetectorFault::CommitFailed), "{e}");
+    assert_eq!((fx.s.catalog.revision, fx.s.undo.len()), (revision, steps));
+    assert!(fx.s.catalog.albums().next().is_none());
+    // the seam fires once: the next commit is a real one
+    assert!(fx.run("detector.commit", json!({"into": {"album": "Yes"}}))["album"]["id"].is_u64());
+}
+
+#[test]
+fn a_keyword_root_with_a_bar_or_no_name_is_a_command_error() {
+    let mut fx = Fx::new("kwroot");
+    let (_pos, _neg, _job) = applied(&mut fx, "K");
+    let revision = fx.s.catalog.revision;
+    for root in ["a|b", "", " lead", "x/y"] {
+        let r = fx.s.execute("detector.commit", &json!({"keywords": {"root": root, "tiers": [{"minScore": 0.5, "keyword": "k"}]}}));
+        assert!(r.is_err(), "root {root:?}");
+    }
+    for keyword in ["a|b", ""] {
+        let r = fx.s.execute("detector.commit", &json!({"keywords": {"tiers": [{"minScore": 0.5, "keyword": keyword}]}}));
+        assert!(r.is_err(), "tier keyword {keyword:?}");
+    }
+    assert_eq!(fx.s.catalog.revision, revision);
+}
+
+#[test]
+fn status_pages_the_ranking_by_offset_and_limit() {
+    let mut fx = Fx::new("paging");
+    let (pos, neg, job) = applied(&mut fx, "P");
+    let page = |fx: &mut Fx, offset: u64, limit: u64| {
+        fx.run("detector.status", json!({"job": job, "include": "ranked", "offset": offset, "limit": limit}))["result"].clone()
+    };
+    let whole = page(&mut fx, 0, 1000);
+    let ids = |v: &Value| v["ranked"].as_array().unwrap().iter().map(|r| r["id"].as_u64().unwrap()).collect::<Vec<_>>();
+    let all_ids = ids(&whole);
+    assert_eq!(all_ids.len(), 240);
+    assert_eq!(whole["matchedTotal"], 240);
+    let mid = page(&mut fx, 100, 5);
+    assert_eq!(ids(&mid), all_ids[100..105], "{mid}");
+    assert_eq!(mid["offset"], 100);
+    assert_eq!(mid["matchedTotal"], 240, "the total is the whole ranking, not the page");
+    // the last page is short, a page past the end is empty, the limit is at least 1
+    assert_eq!(ids(&page(&mut fx, 238, 10)), all_ids[238..]);
+    assert!(ids(&page(&mut fx, 240, 10)).is_empty());
+    assert!(ids(&page(&mut fx, 10_000, 10)).is_empty());
+    assert_eq!(ids(&page(&mut fx, 0, 1)).len(), 1);
+    assert!(all_ids[..120].iter().all(|i| pos.contains(i)) && all_ids[120..].iter().all(|i| neg.contains(i)));
+}
+
+#[test]
+fn fit_takes_its_examples_from_keywords_flags_ratings_albums_and_within() {
+    let mut fx = Fx::new("sources");
+    let (pos, neg) = fx.labelled(12, 10);
+    tag(&mut fx, &pos, "Smoke|Heavy");
+    tag(&mut fx, &neg[..60], "Other");
+    let ops: Vec<Op> = neg.iter().map(|id| Op::SetFlag { id: PhotoId(*id), flag: Flag::Pick }).collect();
+    fx.s.commit("flag", Op::Batch { ops }).unwrap();
+    let ops: Vec<Op> = pos.iter().map(|id| Op::SetRating { id: PhotoId(*id), rating: 4 }).collect();
+    fx.s.commit("rate", Op::Batch { ops }).unwrap();
+    fx.run("library.select", json!({"ids": &pos[..80], "active": pos[0]}));
+    fx.run("album.create", json!({"name": "Eighty", "addSelected": true}));
+    let labels = |fx: &Fx, name: &str| {
+        let l = files::read_labels(&fx.labels_file(name)).unwrap();
+        (l.positives.iter().map(|(i, _)| *i).collect::<Vec<_>>(), l.negatives.iter().map(|(i, _)| *i).collect::<Vec<_>>())
+    };
+    let sorted = |v: &[u64]| {
+        let mut v = v.to_vec();
+        v.sort_unstable();
+        v
+    };
+    let fit = |fx: &mut Fx, name: &str, p: Value, n: Value| fx.run("detector.fit", json!({"name": name, "positives": p, "negatives": n, "wait": true}));
+    // a keyword, and everything under it (the parent keyword names its children), against a flag
+    let st = fit(&mut fx, "KwFlag", json!({"keyword": "Smoke"}), json!({"flag": "pick"}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(labels(&fx, "KwFlag"), (sorted(&pos), sorted(&neg)));
+    assert_eq!(st["counts"]["positives"]["requested"], 120, "{st}");
+    // a rating range against a keyword
+    let st = fit(&mut fx, "Rating", json!({"rating": {"min": 4}}), json!({"keyword": "Other"}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(labels(&fx, "Rating"), (sorted(&pos), sorted(&neg[..60])));
+    // a collection, and the keyword limited to ids with `within`
+    let st = fit(&mut fx, "AlbWithin", json!({"album": "Eighty"}), json!({"keyword": "Other", "within": {"ids": &neg[..50]}}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(labels(&fx, "AlbWithin"), (sorted(&pos[..80]), sorted(&neg[..50])));
+    // within needs a keyword, flag or rating to limit, and a source that names photos is required
+    assert!(fx.s.execute("detector.fit", &json!({"name": "X", "positives": {"ids": &pos, "within": {"ids": [1]}}, "negatives": {"ids": &neg}})).is_err());
+    assert!(fx.s.execute("detector.fit", &json!({"name": "X", "positives": {"within": {"ids": [1]}}, "negatives": {"ids": &neg}})).is_err());
+    // refit takes the same families through add and remove
+    let st = fx.run("detector.refit", json!({"name": "AlbWithin", "remove": {"positives": {"ids": &pos[..20]}}, "wait": true}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(labels(&fx, "AlbWithin").0, sorted(&pos[20..80]));
+}
+
+#[test]
+fn apply_counts_rejects_and_leaves_them_out_when_asked() {
+    let mut fx = Fx::new("rejects");
+    let (pos, neg, _job) = applied(&mut fx, "R");
+    let ops: Vec<Op> = pos[..7].iter().map(|id| Op::SetFlag { id: PhotoId(*id), flag: Flag::Reject }).collect();
+    fx.s.commit("reject", Op::Batch { ops }).unwrap();
+    let ids = all(&pos, &neg);
+    let kept = fx.run("detector.apply", json!({"name": "R", "ids": &ids, "wait": true}));
+    assert_eq!((kept["counts"]["scored"].clone(), kept["counts"]["skippedRejected"].clone()), (json!(240), json!(0)), "{kept}");
+    let st = fx.run("detector.apply", json!({"name": "R", "ids": &ids, "excludeRejected": true, "wait": true}));
+    assert_eq!((st["counts"]["scored"].clone(), st["counts"]["skippedRejected"].clone()), (json!(233), json!(7)), "{st}");
+    let ranked = fx.run("detector.status", json!({"job": st["job"], "include": "ranked", "limit": 1000}))["result"]["ranked"].clone();
+    assert!(ranked.as_array().unwrap().iter().all(|r| !pos[..7].contains(&r["id"].as_u64().unwrap())));
+}
+
+#[test]
+fn a_smart_collection_scopes_apply_by_its_current_matches() {
+    let mut fx = Fx::new("smart");
+    let (pos, neg, _job) = applied(&mut fx, "S");
+    let ops: Vec<Op> = pos[..25].iter().map(|id| Op::SetRating { id: PhotoId(*id), rating: 5 }).collect();
+    fx.s.commit("rate", Op::Batch { ops }).unwrap();
+    let smart = fx.run("album.createSmart", json!({"name": "Fives", "rules": {"rating": 5, "ratingOp": "exactly"}}));
+    assert_eq!(smart["count"], 25, "{smart}");
+    let st = fx.run("detector.apply", json!({"name": "S", "album": "Fives", "wait": true}));
+    assert_eq!((st["counts"]["named"].clone(), st["counts"]["scored"].clone()), (json!(25), json!(25)), "{st}");
+    // the matches are worked out now: more photos rated 5 later join the scope
+    let ops: Vec<Op> = neg[..5].iter().map(|id| Op::SetRating { id: PhotoId(*id), rating: 5 }).collect();
+    fx.s.commit("rate", Op::Batch { ops }).unwrap();
+    let st = fx.run("detector.apply", json!({"name": "S", "album": smart["id"], "wait": true}));
+    assert_eq!(st["counts"]["scored"], 30, "{st}");
+    // a collection set holds collections, not photos: not a scope
+    let set = fx.run("album.create", json!({"name": "A set", "folder": true}));
+    assert!(fx.s.execute("detector.apply", &json!({"name": "S", "album": set["id"]})).is_err());
+}
+
+#[test]
+fn a_folder_scope_is_recursive_only_when_asked() {
+    let mut fx = Fx::new("recursive");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Rec", &pos, &neg);
+    fx.folder = "/lib/sub".into();
+    let sub = fx.bursts(&[Burst { positive: true, frames: 6, start: 2_100_000_000, embed: true, dated: true }]).remove(0);
+    fx.folder = "/lib/sub/deeper".into();
+    let deeper = fx.bursts(&[Burst { positive: true, frames: 4, start: 2_200_000_000, embed: true, dated: true }]).remove(0);
+    let scored = |fx: &mut Fx, path: &str, recursive: Option<bool>| {
+        let mut p = json!({"name": "Rec", "path": path, "wait": true});
+        if let Some(r) = recursive {
+            p["recursive"] = json!(r);
+        }
+        fx.run("detector.apply", p)["counts"]["scored"].as_u64().unwrap()
+    };
+    assert_eq!(scored(&mut fx, "/lib", None), 240, "a folder alone is its own photos");
+    assert_eq!(scored(&mut fx, "/lib", Some(false)), 240);
+    assert_eq!(scored(&mut fx, "/lib", Some(true)), 240 + sub.len() as u64 + deeper.len() as u64);
+    assert_eq!(scored(&mut fx, "/lib/sub", Some(false)), sub.len() as u64);
+    assert_eq!(scored(&mut fx, "/lib/sub", Some(true)), (sub.len() + deeper.len()) as u64);
+    // ids together with a folder intersect
+    let st = fx.run("detector.apply", json!({"name": "Rec", "path": "/lib/sub", "ids": [sub[0], pos[0]], "wait": true}));
+    assert_eq!((st["counts"]["scored"].clone(), st["counts"]["outsideScope"].clone()), (json!(1), json!(1)), "{st}");
+}
+
+// ----- cancel, a read-only folder, a library switched under a job
+
+#[test]
+fn a_cancel_part_way_through_a_fit_leaves_no_file_and_no_row() {
+    let mut fx = Fx::new("midcancel");
+    let (pos, neg) = fx.labelled(12, 10);
+    let (reached, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    fx.s.ml.detect.seams.mid_fit_gate = Some((Arc::clone(&reached), Arc::clone(&release)));
+    let r = fx.run("detector.fit", json!({"name": "Mid", "positives": {"ids": &pos}, "negatives": {"ids": &neg}}));
+    wait_for(|| reached.load(Ordering::SeqCst));
+    assert_eq!(fx.run("detector.status", json!({"job": r["job"]}))["state"], "running", "the fit is in the middle of its work");
+    fx.run("activity.cancel", json!({"id": r["taskId"]}));
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| fx.run("detector.status", json!({"job": r["job"]}))["state"] == "cancelled");
+    assert!(!fx.detector_file("Mid").exists() && !fx.labels_file("Mid").exists());
+    wait_for(|| no_row(&fx.s));
+    assert_eq!(std::fs::read_dir(&fx.models).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
+    assert_eq!(fx.fit("Mid", &pos, &neg)["state"], "done", "the name is free again");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_models_folder_fails_the_job_with_write_failed_and_leaves_no_label_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = Fx::new("readonly");
+    let (pos, neg) = fx.labelled(12, 10);
+    std::fs::set_permissions(&fx.models, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = std::fs::write(fx.models.join("probe"), b"x").is_ok();
+    let st = fx.run("detector.fit", json!({"name": "Ro", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "wait": true}));
+    std::fs::set_permissions(&fx.models, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if probe {
+        lcc_testkit::skip!(System, "the folder can be written despite its mode (running as root?)");
+        return;
+    }
+    assert_eq!((st["state"].as_str().unwrap(), st["error"]["fault"].as_str().unwrap()), ("failed", "WriteFailed"), "{st}");
+    assert!(!fx.detector_file("Ro").exists());
+    assert!(!fx.labels_file("Ro").exists(), "the labels were not written before the detector could be");
+    assert_eq!(fx.fit("Ro", &pos, &neg)["state"], "done", "and once the folder is writable again, the same name fits");
+}
+
+#[test]
+fn a_library_switched_under_a_job_warns_a_fit_and_fails_an_apply() {
+    let mut fx = Fx::new("libswitch");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Keep", &pos, &neg);
+    // an apply in flight when the library is opened elsewhere
+    let release = gate(&mut fx, "g");
+    let a = fx.run("detector.apply", json!({"name": "Keep", "ids": all(&pos, &neg)}));
+    let other = fx.dir.join("lib2");
+    fx.s.open_library(&other, false).unwrap();
+    fx.s.ml_attach_store().unwrap();
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| {
+        fx.s.drain_detect();
+        fx.s.ml.detect.record(a["job"].as_u64().unwrap()).is_none_or(|r| r.state != JobState::Waiting)
+    });
+    if let Some(r) = fx.s.ml.detect.record(a["job"].as_u64().unwrap()) {
+        assert_eq!((r.state, r.error.as_ref().map(|e| e.0)), (JobState::Failed, Some(DetectorFault::LibraryChanged)), "{:?}", r.error);
+    }
+    assert_eq!(refused(&fx.run("detector.show", json!({}))), "NoResult", "no ranking from the old library is held");
+    // a fit in flight: done, with the warning, its label file in the library it began in
+    let (pos2, neg2) = fx.labelled(12, 10);
+    let release = gate(&mut fx, "g2");
+    let f = fx.run("detector.fit", json!({"name": "Moved", "positives": {"ids": &pos2}, "negatives": {"ids": &neg2}}));
+    let third = fx.dir.join("lib3");
+    fx.s.open_library(&third, false).unwrap();
+    fx.s.ml_attach_store().unwrap();
+    release.store(true, Ordering::SeqCst);
+    wait_for(|| fx.run("detector.status", json!({"job": f["job"]}))["state"] == "done");
+    let st = fx.run("detector.status", json!({"job": f["job"]}));
+    assert!(st["warnings"].as_array().unwrap().iter().any(|w| w == "LibraryChangedDuringJob"), "{st}");
+    assert!(fx.detector_file("Moved").is_file());
+    assert!(files::labels_path(&other, "Moved").is_file(), "the labels went to the library the fit began in");
+    assert!(!files::labels_path(&third, "Moved").exists(), "and not to the library switched to");
+}
+
+#[test]
+fn a_fit_that_would_overwrite_an_unreadable_detector_is_refused_at_once_even_with_restricted_given() {
+    let mut fx = Fx::new("badold");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("B", &pos, &neg);
+    std::fs::write(fx.detector_file("B"), b"not json").unwrap();
+    let (before_labels, steps) = (std::fs::read(fx.labels_file("B")).unwrap(), fx.s.ml.detect.jobs.len());
+    for restricted in [json!(true), json!(false)] {
+        let r = fx.run(
+            "detector.fit",
+            json!({"name": "B", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "overwrite": true, "restricted": restricted}),
+        );
+        assert_eq!(refused(&r), "BadFile", "{r}");
+    }
+    assert_eq!(fx.s.ml.detect.jobs.len(), steps, "no job was started, so no fit was run first");
+    assert_eq!(std::fs::read(fx.labels_file("B")).unwrap(), before_labels);
 }

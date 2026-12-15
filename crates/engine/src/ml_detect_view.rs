@@ -10,16 +10,17 @@ const SHOW_DEFAULT_TOP: usize = 5_000;
 const SHOW_MAX_TOP: usize = 20_000;
 
 impl Session {
-    /// The finished `apply` a command means: the one named, else the latest. Refusals: `NoSuchJob`, `JobRunning`
-    /// (the job is still in flight), `NoResult` (a fit job, a failed or cancelled one, one whose ranking was replaced
+    /// The finished `apply` a command means: the one named, else the latest. Refusals: `JobRunning`
+    /// (the job is still in flight), `NoResult` (an unknown job, a fit job, a failed or cancelled one, one whose ranking was replaced
     /// or discarded), then the library and model stamps (`LibraryChanged`, `ModelChanged`).
     fn detect_pick_held(&mut self, job: Option<u64>) -> Result<u64, Out> {
         let id = match job {
             Some(j) => {
                 let Some(r) = self.ml.detect.record(j) else {
+                    // (`status` says `NoSuchJob`; a command that needs a ranking has none for a job it does not know)
                     return Err(refuse(
-                        DetectorFault::NoSuchJob,
-                        format!("no job {j} (only the latest {} are kept)", self.ml.detect.limits.jobs_kept),
+                        DetectorFault::NoResult,
+                        format!("no job {j} (only the latest {} are kept), so it has no ranking", self.ml.detect.limits.jobs_kept),
                     ));
                 };
                 if r.state == JobState::Waiting {
@@ -300,7 +301,18 @@ impl Session {
                 keywords_written += 1;
             }
         }
+        if ops.is_empty() {
+            // keywords only, and no photo reaches a tier or every one that does has its keyword already
+            return Err(refuse(
+                DetectorFault::NothingToCommit,
+                "no photo reaches a keyword tier, or each one that does already has its keyword: the catalog was not changed",
+            ));
+        }
         let op = if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } };
+        #[cfg(test)]
+        if std::mem::take(&mut self.ml.detect.seams.fail_commit) {
+            return Err(refuse(DetectorFault::CommitFailed, "the catalog refused the change: an injected failure"));
+        }
         if let Err(e) = self.commit("Save as Collection", op) {
             return Err(refuse(DetectorFault::CommitFailed, format!("the catalog refused the change: {e}")));
         }

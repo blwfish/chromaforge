@@ -2715,13 +2715,15 @@ impl Session {
                     _ => {}
                 }
             }
-            if ranked && self.source != LibrarySource::RecentlyAdded {
+            // (Recently Added keeps its own order, grouped by import day, so it keeps its stacks as well)
+            let rank_applied = ranked && self.source != LibrarySource::RecentlyAdded;
+            if rank_applied {
                 // best first, under any sort and either direction: the list's own order. Stacks stay expanded (below):
                 // a collapsed stack shows its first member, which may not be the best ranked.
                 let rank: std::collections::HashMap<PhotoId, usize> = self.filter.only.iter().copied().enumerate().map(|(i, id)| (id, i)).collect();
                 visible.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
             }
-            if self.source != LibrarySource::RecentlyDeleted && !ranked {
+            if self.source != LibrarySource::RecentlyDeleted && !rank_applied {
                 visible = self.catalog.arrange_stacks(&visible);
             }
             #[cfg(not(target_arch = "wasm32"))]

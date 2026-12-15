@@ -1,4 +1,4 @@
-//! User-trained detectors in the session (spec `detectors-spec.md`, phase 1): eleven `detector.*` commands over named
+//! User-trained detectors in the session (phase 1): eleven `detector.*` commands over named
 //! linear heads on the shared CLIP index.
 //!
 //! - A detector is trained on labelled photos whose embeddings the index already holds (`ml.index` puts them there; a
@@ -91,6 +91,10 @@ pub(crate) struct Seams {
     pub no_worker: bool,
     /// The next fit job reaches the point of no return, sets the first flag and waits for the second.
     pub ponr_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// The next fit job holds in its progress callback after the first fit: sets the first flag, waits for the second.
+    pub mid_fit_gate: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// The next `commit` finds the catalog refusing its batch.
+    pub fail_commit: bool,
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -216,6 +220,8 @@ pub(crate) struct ApplyDone {
     pub ranked: Vec<Ranked>,
     /// Photos dropped by `excludeTrained` (`None`: not asked, or the library has no label file).
     pub excluded_trained: Option<usize>,
+    /// Photos whose vector gave no finite score (counted, never ranked).
+    pub unscorable: usize,
 }
 
 /// One scored photo of a held ranking.
@@ -277,8 +283,6 @@ pub(crate) struct JobRecord {
     pub tag: String,
     pub result_replaced: bool,
     pub result_discarded: bool,
-    /// An apply's ranking carries trained flags when the library has this detector's label file.
-    pub labels_known: bool,
 }
 
 /// The latest finished `apply`, stamped with the library and feature tag it was made under.
@@ -471,9 +475,7 @@ impl Session {
                 }
             }
             Outcome::Done(DetectOutput::Apply(done)) => {
-                let Some((library, tag, detector, labels_known)) =
-                    self.ml.detect.record(job).map(|r| (Arc::clone(&r.library), r.tag.clone(), r.detector.clone(), r.labels_known))
-                else {
+                let Some((library, tag, detector)) = self.ml.detect.record(job).map(|r| (Arc::clone(&r.library), r.tag.clone(), r.detector.clone())) else {
                     return;
                 };
                 if !Arc::ptr_eq(&library, &self.library_identity) {
@@ -492,14 +494,19 @@ impl Session {
                         None,
                     );
                 }
-                let excluded = done.excluded_trained;
+                let (excluded, unscorable) = (done.excluded_trained, done.unscorable);
                 let held = HeldApply { job, detector, library, tag, ranked: done.ranked };
                 if let Some(old) = self.ml.detect.apply_slot.replace(held) {
                     self.detect_result_gone(old.job, false);
                 }
-                let _ = labels_known;
                 if let Some(r) = self.ml.detect.record_mut(job) {
                     r.state = JobState::Done;
+                    // `scored` was counted before the job ran: a vector that gave no finite score is moved out of it
+                    if let Some(c) = r.counts.as_object_mut() {
+                        let scored = c.get("scored").and_then(Value::as_u64).unwrap_or(0).saturating_sub(unscorable as u64);
+                        c.insert("scored".into(), json!(scored));
+                        c.insert("notScorable".into(), json!(unscorable));
+                    }
                     r.result = excluded.map(|n| json!({"excludedTrained": n}));
                 }
             }
@@ -592,7 +599,6 @@ impl Session {
             tag: tag.to_string(),
             result_replaced: false,
             result_discarded: false,
-            labels_known: false,
         };
         (rec, guard, cancel, progress, started)
     }
