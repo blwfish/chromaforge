@@ -194,7 +194,7 @@ use std::sync::Arc;
 
 pub use cmd::plugin_filters::ROLL_KEY;
 pub use cmd::{CommandInfo, CommandSpec, canonical_id, command_specs, find_command};
-pub use errors::{AiModel, ErrorKind};
+pub use errors::{AiModel, DetectorFault, DetectorWarning, ErrorKind};
 pub use fonts::{CraftFont, craft_fonts};
 use lcc_catalog::{Catalog, Filter, Op, PhotoId, Sort};
 use lcc_develop::DevelopSettings;
@@ -251,6 +251,9 @@ pub enum EngineError {
     /// offers its download (terms first) on [`ErrorKind::ModelMissing`], not on the message.
     #[error("{msg}")]
     ModelMissing { model: AiModel, msg: String },
+    /// A detector command refused or failed (the fault is what code branches on; the message carries the counts).
+    #[error("{message}")]
+    Detector { fault: DetectorFault, message: String },
     #[error("{0}")]
     Other(String),
 }

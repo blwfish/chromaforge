@@ -35,6 +35,100 @@ pub enum AiModel {
     Captioner,
 }
 
+/// What a user-trained detector command refused or failed with: the closed vocabulary the tests and the UI branch on
+/// (never the text). Synchronous refusals of every command but `detector.commit` are results (`{refused: true, fault}`);
+/// `commit`'s are command errors of [`ErrorKind::Detector`]; a job that fails reports its fault in `status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DetectorFault {
+    BadParams,
+    NoSuchDetector,
+    NoSuchJob,
+    NameTaken,
+    AlbumNameTaken,
+    JobRunning,
+    StaleDetector,
+    ModelChanged,
+    LibraryChanged,
+    Lost,
+    JobCrashed,
+    NoWorker,
+    OverlappingClasses,
+    TooFewExamples,
+    TooFewGroups,
+    /// An internal-invariant fault: the fold assignment failed under the minimums.
+    FoldsInfeasible,
+    /// A scope, a fit or a keyword write over its cap.
+    ScopeTooLarge,
+    NoLabelFile,
+    StaleLabelFile,
+    /// A hostile, truncated, oversized or wrong-version detector or label file.
+    BadFile,
+    WriteFailed,
+    ModelsFolderUnset,
+    NothingToCommit,
+    NothingToShow,
+    NoResult,
+    CommitFailed,
+}
+
+impl DetectorFault {
+    /// The name clients see (`fault` in a refused result, `error.fault` in a job's status).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BadParams => "BadParams",
+            Self::NoSuchDetector => "NoSuchDetector",
+            Self::NoSuchJob => "NoSuchJob",
+            Self::NameTaken => "NameTaken",
+            Self::AlbumNameTaken => "AlbumNameTaken",
+            Self::JobRunning => "JobRunning",
+            Self::StaleDetector => "StaleDetector",
+            Self::ModelChanged => "ModelChanged",
+            Self::LibraryChanged => "LibraryChanged",
+            Self::Lost => "Lost",
+            Self::JobCrashed => "JobCrashed",
+            Self::NoWorker => "NoWorker",
+            Self::OverlappingClasses => "OverlappingClasses",
+            Self::TooFewExamples => "TooFewExamples",
+            Self::TooFewGroups => "TooFewGroups",
+            Self::FoldsInfeasible => "FoldsInfeasible",
+            Self::ScopeTooLarge => "ScopeTooLarge",
+            Self::NoLabelFile => "NoLabelFile",
+            Self::StaleLabelFile => "StaleLabelFile",
+            Self::BadFile => "BadFile",
+            Self::WriteFailed => "WriteFailed",
+            Self::ModelsFolderUnset => "ModelsFolderUnset",
+            Self::NothingToCommit => "NothingToCommit",
+            Self::NothingToShow => "NothingToShow",
+            Self::NoResult => "NoResult",
+            Self::CommitFailed => "CommitFailed",
+        }
+    }
+}
+
+/// A non-fatal thing a finished detector job says: the closed vocabulary of `warnings` in its status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DetectorWarning {
+    /// The library was switched while a fit ran: its label file is in the library the job started in.
+    LibraryChangedDuringJob,
+    /// Another CLIP model was selected while a fit ran: the detector is stale at once.
+    ModelChangedDuringJob,
+    /// One burst holds over half of an inner training side's positives: the `lambda` choice rests on it.
+    LambdaDominated,
+    /// The positives sit on at most two shoot days: the folds are bursts, so the figures can read near 1.
+    FewShootDays,
+}
+
+impl DetectorWarning {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LibraryChangedDuringJob => "LibraryChangedDuringJob",
+            Self::ModelChangedDuringJob => "ModelChangedDuringJob",
+            Self::LambdaDominated => "LambdaDominated",
+            Self::FewShootDays => "FewShootDays",
+        }
+    }
+}
+
 /// The kind of an [`EngineError`] (or of an error a frontend raised itself: [`ErrorKind::Other`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -49,6 +143,8 @@ pub enum ErrorKind {
     Cancelled,
     /// The feature needs this model, which is not installed (or still downloading).
     ModelMissing(AiModel),
+    /// A detector command (`detector.commit`) refused or failed with this fault.
+    Detector(DetectorFault),
     Other,
 }
 
@@ -65,6 +161,7 @@ impl EngineError {
             Self::LightroomCatalog { .. } => ErrorKind::LightroomCatalog,
             Self::Cancelled(_) => ErrorKind::Cancelled,
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
+            Self::Detector { fault, .. } => ErrorKind::Detector(*fault),
             Self::Other(_) => ErrorKind::Other,
         }
     }

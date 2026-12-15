@@ -47,6 +47,9 @@ pub(crate) mod aesthetic;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "ml_captions.rs"]
 pub(crate) mod captions;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "ml_detect.rs"]
+pub(crate) mod detect;
 
 /// What a job hands back; its owner (known by the job's key) downcasts it.
 pub(crate) type Output = Box<dyn Any + Send>;
@@ -417,6 +420,9 @@ pub(crate) struct State {
     /// The AI aesthetic score (#488): its heads, the photos left to score, a fit.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) aesthetic: aesthetic::State,
+    /// User-trained detectors (`detector.*`): their own queue, job records and held results.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) detect: detect::State,
     /// Dedicated interactive queue for text queries (`rows: None`) so a search query never waits behind
     /// a running background photo embedding job on `queue` or flickers the `mlIndex` activity row.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -498,6 +504,8 @@ impl Default for State {
             captions: captions::State::default(),
             #[cfg(not(target_arch = "wasm32"))]
             aesthetic: aesthetic::State::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            detect: detect::State::default(),
             query_queue: None,
             preference: None,
             device_choice: Arc::new(Mutex::new(None)),
@@ -1726,6 +1734,47 @@ fn run_model_download(_spec: &Download, _staging_dir: &Path, _models_dir: &Path,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+/// The active embedding model, as far as it can be known without loading its weights: what `ensure_ml_encoder` and the
+/// detector commands (`ml_detect.rs`, which only need the vectors the index already stores) both start from.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ActiveModel {
+    pub(crate) manifest: ModelManifest,
+    /// `id@sha`, the tag the store and a detector's feature set carry.
+    pub(crate) tag: String,
+    pub(crate) model_dir: PathBuf,
+    /// `<library>/ml-embeddings-<id>.bin`; none for an in-memory library.
+    pub(crate) store_path: Option<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Session {
+    /// The active embedding model's manifest, tag and store path (cached manifests; reads nothing heavy).
+    pub(crate) fn ml_active_model(&mut self) -> Result<ActiveModel, String> {
+        let models_dir = self.ml_models_dir.clone().ok_or_else(|| "no ML models folder is configured".to_string())?;
+        let (installed, id_opt) = self.ml.cached_models(&models_dir);
+        let id = id_opt.ok_or_else(|| {
+            "no AI embedding model is installed (install or download one with `ml.models.install` or `ml.models.download`)".to_string()
+        })?;
+        let model_dir = models_dir.join(&id);
+        let manifest = match installed.into_iter().find(|m| m.id == id) {
+            Some(m) => m,
+            None => ModelManifest::read_dir(&model_dir).map_err(|e| e.to_string())?,
+        };
+        let tag = manifest.tag();
+        let store_path = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(store_file_name(&id)));
+        Ok(ActiveModel { manifest, tag, model_dir, store_path })
+    }
+
+    /// Attaches the embedding store of the active model to the session (loading the file when there is one) without
+    /// the encoder: what the detector commands read their vectors from. Returns the active model.
+    pub(crate) fn ml_attach_store(&mut self) -> Result<ActiveModel, String> {
+        let m = self.ml_active_model()?;
+        self.ensure_ml_store(&m.tag, m.manifest.embed_dim, m.store_path.clone())?;
+        Ok(m)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Session {
     /// Ensure the active embedder model is loaded and its [`Store`] is attached for the current library.
     fn ensure_ml_encoder(&mut self, fresh: bool) -> Result<Arc<dyn Encoder>, String> {
@@ -1739,20 +1788,8 @@ impl Session {
             self.ml.models_cache = None;
             self.ml.settings_cache = None;
         }
-        let models_dir = self.ml_models_dir.clone().ok_or_else(|| "no ML models folder is configured".to_string())?;
-        let (installed, id_opt) = self.ml.cached_models(&models_dir);
-        let id = id_opt.ok_or_else(|| {
-            "no AI embedding model is installed (install or download one with `ml.models.install` or `ml.models.download`)".to_string()
-        })?;
-        let model_dir = models_dir.join(&id);
-        let manifest = match installed.into_iter().find(|m| m.id == id) {
-            Some(m) => m,
-            None => ModelManifest::read_dir(&model_dir).map_err(|e| e.to_string())?,
-        };
-        let tag = manifest.tag();
+        let ActiveModel { manifest, tag, model_dir, store_path: expected_store_path, .. } = self.ml_active_model()?;
         self.ml.last_checked = Some(web_time::Instant::now());
-
-        let expected_store_path = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join(store_file_name(&id)));
 
         if let Some((loaded_tag, enc)) = &self.ml.encoder
             && *loaded_tag == tag
@@ -2652,6 +2689,50 @@ impl Session {
             "fitting": false,
             "lastFit": null,
         }))
+    }
+
+    pub(crate) fn detector_fit(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.fit", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_refit(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.refit", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_apply(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.apply", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_show(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.show", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_commit(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.commit", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_list(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(json!({"refused": false, "detectors": [], "available": false, "reason": "user-trained detectors are not available in the web build"}))
+    }
+
+    pub(crate) fn detector_info(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.info", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_remove(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.remove", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_rename(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.rename", "user-trained detectors are not available in the web build"))
+    }
+
+    pub(crate) fn detector_status(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(json!({"refused": false, "job": null, "available": false, "reason": "user-trained detectors are not available in the web build"}))
+    }
+
+    pub(crate) fn detector_discard(&mut self, _p: &Value) -> crate::Result<Value> {
+        Ok(json!({"refused": false, "discarded": []}))
     }
 
     pub(crate) fn ml_orientation_status(&mut self, _p: &Value) -> crate::Result<Value> {

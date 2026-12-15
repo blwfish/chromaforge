@@ -321,6 +321,59 @@ fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMu
     }
 }
 
+/// Writes `data` to a new temporary file beside `path`, created owner-only (0600 on Unix: `write_atomic` keeps a replaced
+/// file's mode, a new file gets the umask's), flushes and fsyncs it and reads it back to check it, and returns the
+/// temporary's name: the caller puts it in place with [`publish_new`] (a first write; the destination is never replaced)
+/// or `fs::rename` (a replacement) and removes the temporary on every path out, since `publish_new` leaves it as a
+/// second link. A failure removes the temporary itself. Refuses a destination that is a symbolic link.
+pub fn stage_private(path: &Path, data: &[u8]) -> io::Result<PathBuf> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a symbolic link", path.display())));
+    }
+    let (tmp, file) = create_private_temp(path)?;
+    let r = (|| {
+        let limit = FAIL_AFTER.with(Cell::get);
+        let mut w = Limited { inner: io::BufWriter::with_capacity(1 << 20, file), n: 0, limit };
+        w.write_all(data)?;
+        w.flush()?;
+        let f = w.inner.into_inner().map_err(|e| e.into_error())?;
+        sync_staged(&f, &tmp)?;
+        drop(f);
+        if !same_content_as(&tmp, data)? {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} did not read back as written", tmp.display())));
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => Ok(tmp),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn create_private_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    static N: AtomicU64 = AtomicU64::new(0);
+    if path.file_name().is_none() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is not a file path", path.display())));
+    }
+    let dir = parent_of(path);
+    for _ in 0..1000 {
+        let tmp = dir.join(format!(".{}-{}-{}.tmp", lcc_brand::BINARY, std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("no free temp file name in {}", dir.display())))
+}
+
 /// Rename the finished temp file over `path`: the one place that step is taken, so the order of the durability steps
 /// (temp file synced, THEN this, THEN the folder) is pinned in tests ([`trace`]).
 pub(crate) fn rename_into_place(tmp: &Path, path: &Path) -> io::Result<()> {

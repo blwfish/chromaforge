@@ -486,7 +486,7 @@ fn set_photo_order(s: &mut Session, p: &Value, c: &str, t: &CustomOrderSource) -
 /// An id the catalog doesn't have (named outright, or kept selected after an undo took its photo
 /// away) is dropped before anything changes, and isn't counted: `skipped` stays the Local count
 /// the toasts name.
-fn album_targets(s: &Session, targets: Vec<PhotoId>) -> (Vec<PhotoId>, usize) {
+pub(crate) fn album_targets(s: &Session, targets: Vec<PhotoId>) -> (Vec<PhotoId>, usize) {
     let mut skipped = 0;
     let kept: Vec<PhotoId> = targets
         .into_iter()

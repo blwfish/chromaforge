@@ -46,8 +46,9 @@ pub const LIBRARY_STATE_FILES: [&str; 6] = ["prefs.json", "presets.json", "folde
 
 /// The folders of the library that are the user's own work, kept like [`LIBRARY_STATE_FILES`]: the regular files
 /// directly inside them (`Profiles/` holds the `.cube` looks the user imported, which `presets.json` refers to when the
-/// library keeps its own store). A folder inside one is not kept.
-pub const LIBRARY_STATE_FOLDERS: [&str; 1] = ["Profiles"];
+/// library keeps its own store; `detector-labels/` holds the labelled examples user-trained detectors were fitted from,
+/// which are irreplaceable work: only its files are kept, not its `trash/` of removed ones). A folder inside one is not kept.
+pub const LIBRARY_STATE_FOLDERS: [&str; 2] = ["Profiles", "detector-labels"];
 
 /// What the app writes into a library's folder that a copy does not keep, and why. A name is exact, or has `*` for
 /// "anything" (`face-embeddings-*.bin`, one per model). Together with the catalog's own files, the entry file, the
