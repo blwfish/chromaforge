@@ -1,0 +1,48 @@
+---
+title: Trained detectors
+description: Teach Chromaforge what you are looking for with photos you label, then rank a folder or collection by how well each photo matches.
+sidebar:
+  order: 12
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+- **What it is**: a *detector* learns one thing ("wheels off the ground", "smoke", "a pass") from photos you label as examples and as non-examples, and then scores any other photos for it. The result is a ranking, best first. It never flags, rates or deletes anything by itself.
+- **Commands only for now**: there is no dialog yet. Detectors are driven by scripts, the control channel and AI agents (see the note below). Every command is listed in the command palette as **Detector: …**.
+- **Needs** the CLIP model and the search index ([AI search](../search/), [AI models](../models/)). Photos that are not indexed are counted and left out; a detector never indexes anything itself. Nothing is downloaded and no photo leaves the computer: a saved detector is a few thousand numbers.
+- **Not in the web build.**
+
+## Train, apply, look, keep
+
+| Step | Command | What happens |
+|---|---|---|
+| Train | `detector.fit` | Name it, say which photos are positives and which negatives (ids, a collection, a keyword, a flag, a rating, or random photos of a folder as negatives). Runs in the background with a **Training detector** row in the activity stack. |
+| Score | `detector.apply` | Scores a folder, a collection or a list of ids and holds the ranking in memory (a **Scoring with detector** row). Writes nothing. |
+| Look | `detector.show` | Shows the ranking in the grid, best first, whatever the sort. It is a view, not a collection: **Edit ▸ Undo** goes back and clearing the filter ends it. |
+| Keep | `detector.commit` | **Save as Collection**: a new collection in score order, and optionally tiered keywords. The only step that changes the library, one undo step. |
+
+## How good is it?
+
+- **Report**: after a fit, `detector.status` and `detector.info` give a cross-validation report: average precision, precision at the top of the ranking, and recall at a given precision or false-positive rate, per fold.
+- **Whole bursts stay together**: photos taken seconds apart are never split between training and test, so a detector cannot score well by recognising a frame's neighbour.
+- **Look at the warnings**: if the positives come from only one or two days the report says so (`FewShootDays`); such figures describe that shoot and say little about a new one. A detector learned within one event works best on the rest of that event.
+- **Scores are not probabilities.** Choose a cutoff by looking at the ranking (`top`, `minScore`), not from the number.
+- **Minimums**: at least 20 photos and 5 bursts per class, and no single burst holding more than 40% of the positives.
+- **Photos you trained on** are marked in the ranking (`trained`, `nearTrained`), because their neighbours score high without telling you anything new; `excludeTrained` leaves them out.
+
+## Where things are kept
+
+- **Detector files** are in the AI models folder (`detector-<name>-<id>.json`), shared by every library on this computer. They hold numbers only.
+- **Labels** (which photos you marked) are in the library's `detector-labels/` folder: your work, so overwriting a detector keeps one backup copy and **removing or renaming one moves its files to a `trash/` folder** instead of deleting them. To restore, move a file back and drop the suffix.
+- **Backups**: a library backup includes `detector-labels/`. Backups go wherever the backup folder points, which may be a synced folder, and cannot tell whose photos a label file came from. Detector files in the models folder are not in any backup; `detector.refit` rebuilds one from the labels.
+- **Restricted material**: pass `restricted: true` when a detector is trained with photos that must not leave this computer. The mark stays on the detector and its labels through every refit and overwrite and is shown by `list` and `info`. It is a reminder the app keeps, not a lock: it cannot stop you copying a file by hand, or a backup folder from being shared.
+
+## Limits
+
+- **Learns what CLIP can see.** It is good at what is in the picture (smoke, a crash, wheels off), not at how sharp it is or where the focus fell.
+- **Another shoot, other results.** A detector trained on one event may do little on another: check the report and look at the top of the ranking.
+- Changing the AI model makes a detector stale; `detector.refit` trains it again from the saved labels onto the new model once the photos are indexed.
+
+<Aside type="note" title="Scripts and agents">
+`detector.fit {name, positives, negatives, wait?}`, `detector.refit {name, add?, remove?}`, `detector.apply {name, ids | album | path}`, `detector.status {job?, include: "ranked"}`, `detector.show {top?, minScore?}`, `detector.commit {into?, keywords?}`, `detector.list`, `detector.info {name}`, `detector.rename {name, to}`, `detector.remove {name}` and `detector.discard`. A refusal comes back as `{refused: true, fault, message}`; check `refused` and, for a job, `state`. In a script or MCP session index first: loop `ml.index {ids, wait: true}` until nothing is queued.
+</Aside>

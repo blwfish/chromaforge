@@ -1,6 +1,6 @@
 # Gaps: where the app falls short of Lightroom
 
-> **Last updated:** 2026-12-09 · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-15 · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 > **Recent changes:** gap 45 opened/measured (DNG opcode order); Assisted Culling parity (`LR-LIB-CULL`, #1996); gap 44 opened (`detail.nrContrast` dead control); Keyword List word-count grouping & CLIP/co-occurrence category suggestions; plug-in `watch`/`timers` (#1776), `publishBatch` (#1775), `httpFiles`/`sftp`/`print` (#1774), `importFiles`/`jobSpawn`/`programRun`/`convert`/`libraryImport` (#1773), `fsFiles`/`folderSettings`/`secrets` (#1772); People face sort & `faces.buildThumbnails` (#1691); `.lrcat` streaming/chunking & sidecar metadata status (#1311, #1312, #1361); `crates/onnxrt` WebGPU ONNX Runtime (#491); FITS raw decode (#1604); file-name metadata tokens (#1584); scoped face maintenance & reset (#1360); OpenEXR export (7.5); Lens Blur (7.1); Tone Equalizer (7.10); highlight reconstruction (7.2); adaptive presets (7.8); Match Look (7.6); process recipes (7.4); skin-tone uniformity (7.9); video optics/Upright/Transform (7.11); HDR gain map AVIF/JXL; speed-edit keys (5.10); brush keyboard & AccessKit (5.8); 100k wheel-scroll frame probe (4.8); CRX subbands/0x200; LibRaw ~400 camera matrices; lensfun download; 47 Olympus/OM bodies verified; plug-in marketplace.
 
 Ranked by user impact then effort. Agents pick the first unassigned gap; update [parity-checklist.md](parity-checklist.md) and [target-app-parity.md](target-app-parity.md) in the same commit. Hours are Opus 5.5 agent wall-clock hours ([target-app-parity.md](target-app-parity.md#how-hours-are-calibrated)). `B` = beta blocker.
@@ -56,10 +56,11 @@ Ranked by user impact then effort. Agents pick the first unassigned gap; update 
 | 45 | **DNG `OpcodeList3` order ignored by develop pipeline** (`LR-EDIT-OPTICS-PROFILE` 🟡): DNG 1.7.1.0 §7 applies opcodes sequentially (`apply_list3` does), whereas `embedded_lens` (`crates/pipeline/src/optics.rs`) always reads vignette at source position (correct for `[FixVignetteRadial, WarpRectilinear]` RAFs, wrong for `[WarpRectilinear, FixVignetteRadial]`: ~0.43% gain error per 1% corner displacement). 187/2,385 DNGs in 1 catalog had both opcodes, all vignette-first. **Build only if real warp-first DNG appears:** add `vignette_after_warp` (`serde(default)`) on `EmbeddedLens` and evaluate vignette at warped pos in CPU `optics.rs` + GPU `geom.wgsl`. | `crates/engine/src/tests_lens_parity.rs` | ~0.4% gain error per 1% warp on warp-first DNGs | 4–8 | [fuji-lens-corrections](fuji-lens-corrections.md) |
 
 **Totals:** Beta-blocking (`B`) gaps **~170–310 h**; total to beta **~280–480 h** (incl. 40–80 h for ~92 open core-path issues; [target-app-parity.md](target-app-parity.md#stage)).
+| 46 | **User-trained detectors have no dialogs** (`CF-AI-DETECTORS` 🟡): phase 1 is eleven `detector.*` commands (MCP, CLI, control channel) that fit a linear head on the CLIP index from labelled photos, apply it to a scope, show the ranking in the grid and save it as a collection; no Train / Apply dialogs, manager or results grid, `ml.pump` does not drain the detector queue (a headless caller polls `detector.status`), and detectors cannot yet use features the shared index lacks (focus and motion measures, full-frame CLIP). It learns within a shoot, not across events. | `crates/ml/src/detector.rs`, `crates/engine/src/ml_detect.rs`, `crates/engine/src/tests_ml_detect.rs` | Agents and scripts only | 40–60 | [detectors](manual-site/src/content/docs/ai/detectors.mdx) |
 
 ## Gaps by Kind
 
-- **Feature:** 5, 8, 11, 12, 13, 15, 16, 18, 19, 29, 37, 39, 41, 42, 43
+- **Feature:** 5, 8, 11, 12, 13, 15, 16, 18, 19, 29, 37, 39, 41, 42, 43, 46
 - **UI / UX:** 4, 23, 24, 28, 30, 38
 - **File format:** 2, 7, 10, 13, 20, 25
 - **Hardware:** 14, 17, 22, 27

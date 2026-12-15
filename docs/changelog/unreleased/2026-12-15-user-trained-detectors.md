@@ -1,0 +1,3 @@
+## Library
+
+- **User-trained detectors (commands only):** `detector.fit`, `refit`, `apply`, `show`, `commit`, `list`, `info`, `remove`, `rename`, `status` and `discard` train a linear head on the CLIP embeddings the search index holds, from labelled photos of the library, and rank any folder or collection with it. The fit is reported by a nested cross-validation grouped by burst; detectors fitted from material that must not leave the machine are marked `restricted`; `show` puts the ranking in the grid best first under any sort (a transient view) and `commit` saves it as a collection or tiered keywords in one undo step.
