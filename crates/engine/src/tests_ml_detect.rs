@@ -80,7 +80,8 @@ impl Fx {
                 let secs = b.start + i as i64;
                 let captured = chrono::DateTime::from_timestamp(secs, 0).unwrap().format("%Y-%m-%dT%H:%M:%S").to_string();
                 let name = format!("p{id}.jpg");
-                let photo = Photo::new(PhotoId(id), Source::File { path: format!("{}/{name}", self.folder) }, &name, "JPEG", 16, 16, "2026-01-01T00:00:00");
+                let photo =
+                    Photo::new(PhotoId(id), Source::File { path: format!("{}/{name}", self.folder) }, &name, "JPEG", 16, 16, "2026-01-01T00:00:00");
                 if b.embed {
                     let fp = super::super::photo_fingerprint(&photo);
                     embeds.push((id, fp, class_vector(b.positive, &mut self.rng, 0.1)));
@@ -999,7 +1000,11 @@ fn show_caps_at_4999_5000_5001_and_the_ceiling_is_20000() {
         let st = fx.run("detector.apply", json!({"name": "Big", "ids": &everyone[..n], "wait": true}));
         assert_eq!(st["state"], "done", "{n}: {st}");
         let r = fx.run("detector.show", json!({}));
-        assert_eq!((r["matched"].as_u64().unwrap(), r["returned"].as_u64().unwrap(), r["truncated"].as_bool().unwrap()), (n as u64, returned as u64, truncated), "{r}");
+        assert_eq!(
+            (r["matched"].as_u64().unwrap(), r["returned"].as_u64().unwrap(), r["truncated"].as_bool().unwrap()),
+            (n as u64, returned as u64, truncated),
+            "{r}"
+        );
         assert_eq!(r["visibleCount"], returned as u64, "{r}");
         assert_eq!(fx.s.filter.only.len(), returned);
         assert_eq!(fx.s.visible_cloned().len(), returned);
@@ -1028,9 +1033,13 @@ fn show_leaves_the_selection_and_ends_a_semantic_search_with_its_cached_query() 
     fx.run("library.select", json!({"ids": [pos[3], pos[4]], "active": pos[4]}));
     let sel = (fx.s.selection.ids.clone(), fx.s.selection.active);
     fx.s.filter.semantic = Some("smoke".into());
-    fx.s.ml.last_query = Some(crate::ml::CachedQuery { text: "smoke".into(), tag: "t".into(), vec: vec![1.0, 0.0, 0.0, 0.0], top_k: 10, threshold: 0.0 });
+    fx.s.ml.last_query =
+        Some(crate::ml::CachedQuery { text: "smoke".into(), tag: "t".into(), vec: vec![1.0, 0.0, 0.0, 0.0], top_k: 10, threshold: 0.0 });
     fx.run("detector.show", json!({"top": 50}));
-    assert!(fx.s.filter.semantic.is_none() && fx.s.ml.last_query.is_none(), "the search and its cache are gone, so an index run cannot refresh the list");
+    assert!(
+        fx.s.filter.semantic.is_none() && fx.s.ml.last_query.is_none(),
+        "the search and its cache are gone, so an index run cannot refresh the list"
+    );
     assert_eq!((fx.s.selection.ids.clone(), fx.s.selection.active), sel, "the selection is not touched by show");
     assert!(fx.s.filter.ordered_only);
 }
@@ -1389,7 +1398,8 @@ fn fit_takes_its_examples_from_keywords_flags_ratings_albums_and_within() {
         v.sort_unstable();
         v
     };
-    let fit = |fx: &mut Fx, name: &str, p: Value, n: Value| fx.run("detector.fit", json!({"name": name, "positives": p, "negatives": n, "wait": true}));
+    let fit =
+        |fx: &mut Fx, name: &str, p: Value, n: Value| fx.run("detector.fit", json!({"name": name, "positives": p, "negatives": n, "wait": true}));
     // a keyword, and everything under it (the parent keyword names its children), against a flag
     let st = fit(&mut fx, "KwFlag", json!({"keyword": "Smoke"}), json!({"flag": "pick"}));
     assert_eq!(st["state"], "done", "{st}");
@@ -1404,7 +1414,9 @@ fn fit_takes_its_examples_from_keywords_flags_ratings_albums_and_within() {
     assert_eq!(st["state"], "done", "{st}");
     assert_eq!(labels(&fx, "AlbWithin"), (sorted(&pos[..80]), sorted(&neg[..50])));
     // within needs a keyword, flag or rating to limit, and a source that names photos is required
-    assert!(fx.s.execute("detector.fit", &json!({"name": "X", "positives": {"ids": &pos, "within": {"ids": [1]}}, "negatives": {"ids": &neg}})).is_err());
+    assert!(
+        fx.s.execute("detector.fit", &json!({"name": "X", "positives": {"ids": &pos, "within": {"ids": [1]}}, "negatives": {"ids": &neg}})).is_err()
+    );
     assert!(fx.s.execute("detector.fit", &json!({"name": "X", "positives": {"within": {"ids": [1]}}, "negatives": {"ids": &neg}})).is_err());
     // refit takes the same families through add and remove
     let st = fx.run("detector.refit", json!({"name": "AlbWithin", "remove": {"positives": {"ids": &pos[..20]}}, "wait": true}));

@@ -1227,7 +1227,12 @@ fn unequal_classes_fit_a_balanced_head_not_an_unweighted_one() {
         let idx: Vec<usize> = (0..n).collect();
         let (head, info) = fit_head(&data, &idx, 1.0, &never).expect("fit");
         assert!(info.converged, "{info:?}");
-        assert!(head.bias.abs() < 1e-3, "{pos}/{neg}: bias {} is not the balanced 0 (unweighted would be {})", head.bias, (pos as f64 / neg as f64).ln());
+        assert!(
+            head.bias.abs() < 1e-3,
+            "{pos}/{neg}: bias {} is not the balanced 0 (unweighted would be {})",
+            head.bias,
+            (pos as f64 / neg as f64).ln()
+        );
     }
     // and on separable-ish data the unequal fit differs from a unit-weight fit of the same rows
     let (x, y, _) = problem_data(40, 3, 21);

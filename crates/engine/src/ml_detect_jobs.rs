@@ -378,7 +378,9 @@ struct FitRequest {
 fn refusal_to_out(r: Refusal, pos: &ClassTally, neg: &ClassTally) -> Out {
     let counts = json!({"positives": pos.json(), "negatives": neg.json()});
     match r {
-        Refusal::BadShape(m) => refuse(DetectorFault::BadIndex, format!("the stored vectors do not fit together: {m}; clear the index and index again")),
+        Refusal::BadShape(m) => {
+            refuse(DetectorFault::BadIndex, format!("the stored vectors do not fit together: {m}; clear the index and index again"))
+        }
         Refusal::NonFinite { frames } => {
             refuse(DetectorFault::BadIndex, format!("{frames} stored vectors are not finite numbers; clear the index and index again"))
         }
@@ -485,7 +487,9 @@ impl Session {
     /// Starts the fit job for a resolved request (the synchronous checks are done): plan, snapshot, submit.
     fn detect_start_fit(&mut self, req: FitRequest) -> Result<Value, Out> {
         let cmd = req.cmd;
-        let FitRequest { name, mut positives, mut negatives, sources, shortfall, seed, prevalence, restricted, overwrite, wait, started, kind, .. } = req;
+        let FitRequest {
+            name, mut positives, mut negatives, sources, shortfall, seed, prevalence, restricted, overwrite, wait, started, kind, ..
+        } = req;
         let cap = self.ml.detect.limits.fit.max_frames;
         let named = positives.tally.requested.saturating_add(negatives.tally.requested);
         if named > cap {

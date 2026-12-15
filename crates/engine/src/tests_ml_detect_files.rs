@@ -206,7 +206,10 @@ fn the_read_caps_at_below_and_above() {
         let at = read(path);
         sized(path, cap + 1);
         let above = read(path);
-        assert!(!below.contains("allowed") && !at.contains("allowed"), "{what}: at and below the cap the file is read and judged on its content: {below} / {at}");
+        assert!(
+            !below.contains("allowed") && !at.contains("allowed"),
+            "{what}: at and below the cap the file is read and judged on its content: {below} / {at}"
+        );
         assert!(above.contains("allowed"), "{what}: one over is refused for its size: {above}");
     }
 }

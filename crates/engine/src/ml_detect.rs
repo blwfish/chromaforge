@@ -475,7 +475,8 @@ impl Session {
                 }
             }
             Outcome::Done(DetectOutput::Apply(done)) => {
-                let Some((library, tag, detector)) = self.ml.detect.record(job).map(|r| (Arc::clone(&r.library), r.tag.clone(), r.detector.clone())) else {
+                let Some((library, tag, detector)) = self.ml.detect.record(job).map(|r| (Arc::clone(&r.library), r.tag.clone(), r.detector.clone()))
+                else {
                     return;
                 };
                 if !Arc::ptr_eq(&library, &self.library_identity) {

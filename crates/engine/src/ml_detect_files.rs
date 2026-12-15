@@ -294,8 +294,7 @@ pub(crate) struct Pair<'a> {
 type Inject = Option<WriteStep>;
 
 fn fails(inject: Inject, step: WriteStep) -> std::io::Result<()> {
-    let hit = inject == Some(step)
-        || (inject == Some(WriteStep::PutLabelsThenRestore) && matches!(step, WriteStep::PutLabels | WriteStep::Restore));
+    let hit = inject == Some(step) || (inject == Some(WriteStep::PutLabelsThenRestore) && matches!(step, WriteStep::PutLabels | WriteStep::Restore));
     if hit { Err(std::io::Error::other("injected failure")) } else { Ok(()) }
 }
 
