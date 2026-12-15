@@ -1159,3 +1159,15 @@ fn measure_fit_time() {
         );
     }
 }
+
+#[test]
+fn a_tie_in_the_lambda_search_goes_to_the_larger_lambda() {
+    // exactly separable and noiseless: every lambda ranks every inner test fold perfectly (AP exactly 1), so the six
+    // candidates tie and the rule picks the largest
+    let (frames, features) = build(&counts(16, 16, 8), 4, 0.0, 9);
+    let inp = input(&frames, &features, 4);
+    let pl = plan(&inp, &Limits::default()).expect("plan");
+    let out = run(&inp, &pl, &never, &quiet).expect("run");
+    assert_eq!(out.head.lambda, 10.0);
+    assert_eq!(out.report.lambda, 10.0);
+}
