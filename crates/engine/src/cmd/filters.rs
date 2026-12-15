@@ -21,10 +21,16 @@ fn list(s: &Session) -> Value {
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "filter.savePreset";
     let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(C, "missing `name`"))?.to_string();
-    if s.filter == Filter::default() {
+    // a preset is a rule, not a result set: the photos a search or a ranking found (and the ranked flag, which an older
+    // build would refuse to read) are not saved with it
+    let mut rule = s.filter.clone();
+    rule.only.clear();
+    rule.only_none = false;
+    rule.ordered_only = false;
+    if rule == Filter::default() {
         return Err(bad(C, "the filter is empty: set some filters first"));
     }
-    let preset = FilterPreset { name: name.clone(), filter: s.filter.clone() };
+    let preset = FilterPreset { name: name.clone(), filter: rule };
     match s.filter_presets.iter_mut().find(|f| f.name.eq_ignore_ascii_case(&name)) {
         Some(f) => *f = preset,
         None => s.filter_presets.push(preset),

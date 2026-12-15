@@ -2491,6 +2491,23 @@ impl Session {
     pub fn show_only(&mut self, photos: Vec<lcc_catalog::PhotoId>) {
         self.shelved_filter = None;
         self.filter.only_none = photos.is_empty();
+        self.filter.ordered_only = false;
+        self.filter.only = photos;
+    }
+
+    /// Shows `photos` in this order, best first, under any sort (`detector.show`): the ranked view. Like [`Session::show_only`]
+    /// it forgets a filter put aside by Enable Filters, and it also clears the semantic search (its query and the cached
+    /// embedding the indexing pump would refresh `only` from), so a later `ml.index` does not overwrite the list. The
+    /// source, the other filters and the selection stay as they are: `only` is ANDed with them. An empty list shows nothing.
+    pub fn show_ranked(&mut self, photos: Vec<lcc_catalog::PhotoId>) {
+        self.shelved_filter = None;
+        self.filter.semantic = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ml.last_query = None;
+        }
+        self.filter.only_none = photos.is_empty();
+        self.filter.ordered_only = !photos.is_empty();
         self.filter.only = photos;
     }
 
@@ -2525,6 +2542,10 @@ impl Session {
         }
         if self.filter.album.as_ref().is_some_and(gone) {
             self.filter.album = None;
+        }
+        // the ranked view needs a list to rank: whatever emptied `only` (a chip, `library.filter`, a preset) ends it
+        if self.filter.ordered_only && self.filter.only.is_empty() {
+            self.filter.ordered_only = false;
         }
     }
 
@@ -2590,7 +2611,9 @@ impl Session {
                     LibrarySource::LibraryFolder => self.custom_order_source().is_some(),
                     _ => false,
                 };
-            let whole = own_order || self.filter.semantic.is_some() || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            // (a ranked view, `detector.show`, is the filter's list in its own order: worked out whole as well)
+            let ranked = self.filter.ordered_only && !self.filter.only.is_empty();
+            let whole = own_order || self.filter.semantic.is_some() || ranked || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
             let clocked = self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog);
@@ -2688,7 +2711,13 @@ impl Session {
                     _ => {}
                 }
             }
-            if self.source != LibrarySource::RecentlyDeleted {
+            if ranked && self.source != LibrarySource::RecentlyAdded {
+                // best first, under any sort and either direction: the list's own order. Stacks stay expanded (below):
+                // a collapsed stack shows its first member, which may not be the best ranked.
+                let rank: std::collections::HashMap<PhotoId, usize> = self.filter.only.iter().copied().enumerate().map(|(i, id)| (id, i)).collect();
+                visible.sort_by_key(|id| rank.get(id).copied().unwrap_or(usize::MAX));
+            }
+            if self.source != LibrarySource::RecentlyDeleted && !ranked {
                 visible = self.catalog.arrange_stacks(&visible);
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -2807,6 +2836,10 @@ impl Session {
     /// no one order (unless nothing is below it: the view is its own photos then), and neither
     /// does a folder only browsed in Local.
     pub fn custom_order_source(&self) -> Option<CustomOrderSource> {
+        // a ranked view (`detector.show`) is not any collection's order: a drag in it would bake the rank into one
+        if self.filter.ordered_only {
+            return None;
+        }
         match &self.source {
             LibrarySource::Album(a) if self.catalog.has_custom_order(*a) => Some(CustomOrderSource::Album(*a)),
             LibrarySource::LibraryFolder => self
@@ -3438,6 +3471,8 @@ mod tests_process;
 mod tests_profile_manager;
 #[cfg(test)]
 mod tests_quality_scan;
+#[cfg(test)]
+mod tests_ranked_view;
 #[cfg(test)]
 mod tests_recheck;
 #[cfg(test)]

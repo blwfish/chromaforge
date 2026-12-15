@@ -1294,6 +1294,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     } else if !sets_only {
                         s.filter.only.clear();
                         s.filter.only_none = false;
+                        s.filter.ordered_only = false;
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             s.ml.last_query = None;

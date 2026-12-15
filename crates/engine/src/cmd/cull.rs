@@ -2453,6 +2453,7 @@ fn similar_results(s: &mut Session, id: PhotoId, p: &Value) -> Result<Value> {
         s.filter.only = hits.iter().map(|h| h.0).collect();
         // an empty `only` means "no constraint": no hits is its own state that shows no photos
         s.filter.only_none = s.filter.only.is_empty();
+        s.filter.ordered_only = false;
     }
     Ok(json!({"photos": hits.iter().map(|(i, v)| json!({"id": i.0, "similarity": round3(*v)})).collect::<Vec<_>>()}))
 }

@@ -41,6 +41,10 @@ pub struct Filter {
     /// Explicit empty result (since empty `only` means unconstrained).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_none: bool,
+    /// The grid shows `only` in the list's own order, best first, under any sort (a detector's ranking, `detector.show`).
+    /// Inert while `only` is empty. Never written when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordered_only: bool,
     /// Semantic search query (`LR-FILT-SEARCH-AI`); results stored in `only`/`only_none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<String>,

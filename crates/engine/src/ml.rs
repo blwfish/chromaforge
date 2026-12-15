@@ -1952,6 +1952,7 @@ impl Session {
         if let Ok(hits) = store.search(&cached.vec, cached.top_k, cached.threshold, Some(&allowed)) {
             let ids: Vec<PhotoId> = hits.into_iter().map(|h| PhotoId(h.photo_id)).collect();
             self.filter.only_none = ids.is_empty();
+            self.filter.ordered_only = false;
             self.filter.only = ids;
         }
     }
@@ -2383,6 +2384,7 @@ impl Session {
             self.filter.semantic = None;
             self.filter.only.clear();
             self.filter.only_none = false;
+            self.filter.ordered_only = false;
             self.ml.last_query = None;
             return Ok(Vec::new());
         };
@@ -2396,6 +2398,7 @@ impl Session {
             self.filter.semantic = Some(text);
             self.filter.only.clear();
             self.filter.only_none = true;
+            self.filter.ordered_only = false;
             self.ml.last_query = None;
             return Ok(Vec::new());
         }
@@ -2416,6 +2419,7 @@ impl Session {
         self.filter.semantic = Some(text.clone());
         self.filter.only = hits.iter().map(|h| PhotoId(h.photo_id)).collect();
         self.filter.only_none = self.filter.only.is_empty();
+        self.filter.ordered_only = false;
         self.ml.last_query = Some(CachedQuery { text, tag, vec: qvec, top_k, threshold });
         Ok(hits)
     }
@@ -2505,6 +2509,7 @@ impl Session {
             self.filter.semantic = Some(text.clone());
             self.filter.only = hits.iter().map(|h| PhotoId(h.photo_id)).collect();
             self.filter.only_none = self.filter.only.is_empty();
+            self.filter.ordered_only = false;
             self.ml.last_query = Some(CachedQuery { text: text.clone(), tag, vec: qvec, top_k, threshold });
             self.reconcile_view();
             self.save_view();
@@ -2539,6 +2544,7 @@ impl Session {
             self.filter.semantic = None;
             self.filter.only.clear();
             self.filter.only_none = false;
+            self.filter.ordered_only = false;
             self.ml.last_query = None;
             return Ok(Vec::new());
         }
