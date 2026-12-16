@@ -336,6 +336,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.cellExpanded", "Expanded Cells", None, "View>Grid View Style"),
     ("view.cellIndex", "Show Index Numbers", None, "View>Grid View Style"),
     ("view.cellBadges", "Show Thumbnail Badges", None, "View>Grid View Style"),
+    // {show?}: the detector's score on each photo of a shown ranking (toggles when omitted)
+    ("view.detectorScores", "Show Detector Scores", None, "View>Grid View Style"),
     // Library's `=` / `-`, Home / End (module keys, see `crate::module::LIBRARY_KEYS`)
     ("view.thumbLarger", "Increase Thumbnail Size", None, "View>Grid View Style"),
     ("view.thumbSmaller", "Decrease Thumbnail Size", None, "View>Grid View Style"),
@@ -975,6 +977,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.secondWindow" => {
             app.ui.second_window = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.second_window);
             Ok(json!({"show": app.ui.second_window}))
+        }
+        "view.detectorScores" => {
+            app.ui.show_detector_scores = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_detector_scores);
+            Ok(json!({"show": app.ui.show_detector_scores}))
         }
         "view.photoCounts" => {
             app.ui.show_counts = p.get("show").and_then(Value::as_bool).unwrap_or(!app.ui.show_counts);

@@ -271,6 +271,7 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.cellExpanded",
             "view.cellIndex",
             "view.cellBadges",
+            "view.detectorScores",
             "---",
             "view.thumbSizeUp",
             "view.thumbSizeDown",
@@ -395,6 +396,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.cellExpanded" => Some(u.lib.cell_style == crate::libtools::CellStyle::Expanded),
         "view.cellIndex" => Some(u.lib.cell_index),
         "view.cellBadges" => Some(u.lib.cell_badges),
+        "view.detectorScores" => Some(u.show_detector_scores),
         "view.secondWindow" => Some(u.second_window),
         "view.photoGrid" => Some(u.view == ViewMode::PhotoGrid),
         "view.squareGrid" => Some(u.view == ViewMode::SquareGrid),
@@ -758,6 +760,8 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         "Sort" => {
             use lcc_catalog::SortKey::*;
             let cur = app.session.sort;
+            // a detector's ranking in its own order: the sort underneath is not what is shown
+            let best = app.session.rank_order_shown();
             let mut v: Vec<MenuNode> = [
                 ("Capture Date", CaptureDate, "captureDate"),
                 ("Import Date", ImportDate, "importDate"),
@@ -770,10 +774,12 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
             ]
             .into_iter()
-            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(cur.key == key)))
+            .map(|(label, key, k)| item("library.sort", json!({"key": k}), label, None, true, Some(!best && cur.key == key)))
             .collect();
-            let can_custom = crate::panels::grid::custom_order_source(app).is_some();
-            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, can_custom, Some(can_custom && cur.key == Custom)));
+            // (Custom Order is offered from best match too: choosing it leaves the ranking's order)
+            let can_custom = best || crate::panels::grid::custom_order_source(app).is_some();
+            v.push(item("library.sort", json!({"key": "custom"}), "Custom Order", None, can_custom, Some(can_custom && !best && cur.key == Custom)));
+            v.push(item("library.sort", json!({"key": "bestMatch"}), "Best Match", None, app.session.ranked_list_shown(), Some(best)));
             v.push(item("library.shuffle", json!({}), "Reshuffle", None, cur.key == Random, None));
             v.push(MenuNode::Separator);
             // a shuffle has no direction worth choosing
@@ -783,7 +789,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 "Ascending",
                 None,
                 cur.key != Random,
-                (cur.key != Random).then_some(cur.ascending),
+                (cur.key != Random).then_some(!best && cur.ascending),
             ));
             v.push(item(
                 "library.sort",
@@ -791,7 +797,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                 "Descending",
                 None,
                 cur.key != Random,
-                (cur.key != Random).then_some(!cur.ascending),
+                (cur.key != Random).then_some(!best && !cur.ascending),
             ));
             v.push(MenuNode::Separator);
             use lcc_catalog::GroupBy;

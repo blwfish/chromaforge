@@ -18,8 +18,16 @@ import { Aside } from '@astrojs/starlight/components';
 |---|---|---|
 | Train | `detector.fit` | Name it, say which photos are positives and which negatives (ids, a collection, a keyword, a flag, a rating, or random photos of a folder as negatives). Runs in the background with a **Training detector** row in the activity stack. |
 | Score | `detector.apply` | Scores a folder, a collection or a list of ids and holds the ranking in memory (a **Scoring with detector** row). Writes nothing. |
-| Look | `detector.show` | Shows the ranking in the grid, best first, whatever the sort. It is a view, not a collection: **Edit ▸ Undo** goes back and clearing the filter ends it. |
+| Look | `detector.show` | Shows the ranking in the grid, best first. It is a view, not a collection: **Edit ▸ Undo** goes back and clearing the filter ends it. See [Looking at a ranking](#looking-at-a-ranking). |
 | Keep | `detector.commit` | **Save as Collection**: a new collection in score order, and optionally tiered keywords. The only step that changes your photos, collections or keywords; one undo step. Keywords written this way are ordinary keywords and **are exported with the photo by default**, so a detector's guess can leave your computer with the file; check the export keyword settings if that matters. |
+
+## Looking at a ranking
+
+- **Best match** is one order among others. The ranking opens in it; choosing any other sort (or direction) under **Sort** re-orders the **same photos**, and the **Only N photos** chip stays. **Sort ▸ Best Match** (or `library.sort {key: "bestMatch"}`) brings the ranking's order back; it is offered only while the photos shown are a detector's ranking.
+- **Date headers** are not shown in best-match order (they would break the ranking into one group per day). They are back under a date sort. **Recently Added** and published collections keep their own order and headers, whatever you choose.
+- **Stacks** are opened in best-match order, so every photo sits where it ranks, and behave as usual under another sort.
+- **Scores** are drawn on the thumbnails of a shown ranking, under any sort: the number the ranking was made with, between 0 and 1. It is **not a probability**; compare photos with it, do not read it as a chance. **View ▸ Grid View Style ▸ Show Detector Scores** hides or shows them, and the choice is remembered. Scores are shown only while the result is held: after `detector.discard`, another `detector.apply`, switching library or AI model, the photos stay but the numbers go.
+- A preset or smart collection saved from a ranked view keeps the filters, not the ranking.
 
 ## How good is it?
 

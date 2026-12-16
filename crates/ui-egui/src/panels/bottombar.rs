@@ -69,7 +69,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         }
                         if library_grid && left_rect.width() >= 520.0 {
                             ui.add_space(6.0);
-                            let label = format!("{}: {}", crate::i18n::tr("Sort"), crate::i18n::tr(sort_key_label(app.session.sort.key)));
+                            let shown = if app.session.rank_order_shown() { "Best Match" } else { sort_key_label(app.session.sort.key) };
+                            let label = format!("{}: {}", crate::i18n::tr("Sort"), crate::i18n::tr(shown));
                             let sort = crate::widgets::dropdown(ui, "sortLabel", &label, t.font(12.5), t.text_label);
                             egui::Popup::menu(&sort).show(|ui| sort_menu(app, ui));
                         } else {
@@ -448,6 +449,7 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     use lcc_catalog::GroupBy;
     use lcc_catalog::SortKey::*;
     let cur = app.session.sort;
+    let best = app.session.rank_order_shown();
     ui.label(egui::RichText::new(crate::i18n::tr("Sort by")).weak());
     for (label, key, k) in [
         ("Capture Date", CaptureDate, "captureDate"),
@@ -460,16 +462,19 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ("Quality", Quality, "quality"),
         ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
     ] {
-        if ui.pick_label(cur.key == key, crate::i18n::tr(label)).clicked() {
+        if ui.pick_label(!best && cur.key == key, crate::i18n::tr(label)).clicked() {
             let _ = app.run("library.sort", json!({"key": k}));
         }
     }
-    let can_custom = crate::panels::grid::custom_order_source(app).is_some();
+    let can_custom = best || crate::panels::grid::custom_order_source(app).is_some();
     ui.add_enabled_ui(can_custom, |ui| {
-        if ui.pick_label(cur.key == Custom && can_custom, crate::i18n::tr("Custom Order")).clicked() {
+        if ui.pick_label(!best && cur.key == Custom && can_custom, crate::i18n::tr("Custom Order")).clicked() {
             let _ = app.run("library.sort", json!({"key": "custom"}));
         }
     });
+    if app.session.ranked_list_shown() && ui.pick_label(best, crate::i18n::tr("Best Match")).clicked() {
+        let _ = app.run("library.sort", json!({"key": "bestMatch"}));
+    }
     if cur.key == Random && ui.button(crate::i18n::tr("Reshuffle")).clicked() {
         let _ = app.run("library.shuffle", json!({}));
     }
@@ -482,10 +487,10 @@ fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     ui.separator();
     ui.add_enabled_ui(cur.key != Random, |ui| {
-        if ui.pick_label(cur.key != Random && cur.ascending, crate::i18n::tr("Ascending")).clicked() {
+        if ui.pick_label(!best && cur.key != Random && cur.ascending, crate::i18n::tr("Ascending")).clicked() {
             let _ = app.run("library.sort", json!({"ascending": true}));
         }
-        if ui.pick_label(cur.key != Random && !cur.ascending, crate::i18n::tr("Descending")).clicked() {
+        if ui.pick_label(!best && cur.key != Random && !cur.ascending, crate::i18n::tr("Descending")).clicked() {
             let _ = app.run("library.sort", json!({"ascending": false}));
         }
     });

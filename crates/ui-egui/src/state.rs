@@ -1771,6 +1771,8 @@ pub struct UiState {
     pub grid_info: String,
     /// Photo counts next to sources and albums in the left panel.
     pub show_counts: bool,
+    /// The detector's score on the thumbnails of a shown ranking (View ▸ Grid View Style ▸ Show Detector Scores).
+    pub show_detector_scores: bool,
     /// Face / pet boxes (read from XMP) over the photo in the loupe, switched on (View ▸ Face
     /// Boxes). Off by default (they get in the way of looking at the photo); they also show while a
     /// face is being named or a photo was opened from the People view
@@ -3296,6 +3298,7 @@ impl Default for UiState {
             show_filenames: true,
             grid_info: "filename".into(),
             show_counts: true,
+            show_detector_scores: true,
             face_boxes: false,
             draw_faces: false,
             hdr_preview: true,

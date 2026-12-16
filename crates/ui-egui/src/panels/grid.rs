@@ -691,7 +691,9 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // (the view puts the most recent year first there, whatever the sort)
     let memories = app.session.source == lcc_engine::LibrarySource::Memories;
     let by = if memories { lcc_catalog::GroupBy::Year } else { resolve_group(app.session.sort.group, target) };
+    // (a ranking shown best match first has no date runs: they would cut it into one header per run of equal dates)
     let group_key = match app.session.source {
+        _ if app.session.rank_order_shown() => None,
         lcc_engine::LibrarySource::RecentlyDeleted => None,
         lcc_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
         _ if memories => Some(SortKey::CaptureDate),
@@ -822,6 +824,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         if let Some(r) = scroll_to {
             ui.scroll_to_rect(r.translate(origin.to_vec2()), None);
         }
+        // the scores of a shown ranking, asked for once a frame; each cell then looks its own up
+        let scores = if app.ui.show_detector_scores { app.session.detector_shown_scores() } else { None };
         // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
         for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
@@ -837,6 +841,9 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 cell(app, ui, id, r, square, onscreen, ppp, i);
                 if onscreen {
                     super::cells::extras(app, ui, id, r, square, i, albums.as_deref());
+                }
+                if onscreen && let Some(score) = scores.as_ref().and_then(|s| s.get(&id)) {
+                    score_badge(ui, id, r, square, stacks.contains_key(&id), *score);
                 }
                 if let Some((sid, pos)) = stacks.get(&id) {
                     stack_badge(app, ui, id, *sid, *pos, r, square);
@@ -2235,6 +2242,23 @@ pub fn label_items(app: &mut LccApp, ui: &mut egui::Ui, current: Option<ColorLab
 /// A label as the `label` parameter of `photo.label` / `folder.label` names it.
 pub fn label_param(l: Option<ColorLabel>) -> String {
     l.map_or_else(|| "none".to_string(), |l| format!("{l:?}").to_lowercase())
+}
+
+/// The detector's score on a photo of a shown ranking, at the cell's top left (under the stack badge when there is
+/// one, and under a square cell's caption): the number the ranking was made with, not a percentage.
+fn score_badge(ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool, stacked: bool, score: f64) {
+    if r.width() < 56.0 {
+        return;
+    }
+    let t = Tokens::get(ui.ctx());
+    let p = ui.painter();
+    let g = p.layout_no_wrap(format!("{score:.3}"), t.semibold(10.5), Color32::WHITE);
+    let origin = if square { r.min + vec2(10.0, 26.0) } else { r.min + vec2(5.0, 5.0) };
+    let origin = if stacked { origin + vec2(0.0, 24.0) } else { origin };
+    let br = Rect::from_min_size(origin, vec2(g.size().x + 12.0, 18.0));
+    p.rect_filled(br, 9.0, Color32::from_black_alpha(165));
+    p.galley(pos2(br.min.x + 6.0, br.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    register(ui.ctx(), format!("badge:score:{}", id.0), br);
 }
 
 /// Stack badge at the cell's top-left: the photo count on a collapsed stack's top, `i/n` on the
