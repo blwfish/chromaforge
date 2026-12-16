@@ -314,9 +314,14 @@ struct ClassSet {
 }
 
 impl Session {
-    /// Classifies the ids a class names (4.5): the accounting, the labels to keep, the photos to train on. With
-    /// `stored` (a refit), a label whose fingerprint no longer matches its photo is dropped and counted `notIndexed`.
-    fn detect_class(&self, named: &[u64], store: &lcc_ml::Store, stored: Option<&HashMap<u64, u64>>) -> ClassSet {
+    /// Classifies the ids a class names (4.5): the accounting, the labels to keep, the photos to train on.
+    ///
+    /// `stored` is a refit's saved labels (id to the fingerprint the label was made on). A saved label is never dropped
+    /// for being unusable now (deleted, browsed only, unknown, changed content): it is kept with its saved fingerprint
+    /// and only left out of training, so a restored or reverted photo counts again at the next refit. A changed one is
+    /// not re-stamped, so other content cannot take over a label by itself; `relabelled` holds the ids the caller named
+    /// again in `add`, which are labels made now.
+    fn detect_class(&self, named: &[u64], store: &lcc_ml::Store, stored: Option<&HashMap<u64, u64>>, relabelled: &HashSet<u64>) -> ClassSet {
         let mut seen: HashSet<u64> = HashSet::new();
         let mut set = ClassSet { labels: Vec::new(), train: Vec::new(), tally: ClassTally { requested: named.len(), ..ClassTally::default() } };
         for &raw in named {
@@ -324,21 +329,27 @@ impl Session {
                 set.tally.duplicates += 1;
                 continue;
             }
-            let Some(p) = self.catalog.photo(PhotoId(raw)) else {
-                set.tally.unknown_ids += 1;
-                continue;
+            let held = stored.and_then(|s| s.get(&raw)).copied();
+            let photo = self.catalog.photo(PhotoId(raw));
+            let unusable = match photo {
+                None => Some(&mut set.tally.unknown_ids),
+                Some(p) if p.local => Some(&mut set.tally.skipped_local),
+                Some(p) if p.deleted => Some(&mut set.tally.skipped_deleted),
+                Some(_) => None,
             };
-            if p.local {
-                set.tally.skipped_local += 1;
+            if let Some(count) = unusable {
+                *count += 1;
+                set.labels.extend(held.map(|fp| (raw, fp)));
                 continue;
             }
-            if p.deleted {
-                set.tally.skipped_deleted += 1;
-                continue;
-            }
+            let Some(p) = photo else { continue };
             let fp = super::super::photo_fingerprint(p);
-            if stored.and_then(|s| s.get(&raw)).is_some_and(|old| *old != fp) {
-                set.tally.not_indexed += 1;
+            if let Some(old) = held
+                && old != fp
+                && !relabelled.contains(&raw)
+            {
+                set.tally.changed_fingerprint += 1;
+                set.labels.push((raw, old));
                 continue;
             }
             set.labels.push((raw, fp));
@@ -495,7 +506,13 @@ impl Session {
         if named > cap {
             return Err(refuse_with(
                 DetectorFault::ScopeTooLarge,
-                format!("the sources name {named} photos, at most {cap} are used in one fit: name fewer"),
+                if kind == Kind::Refit {
+                    format!(
+                        "the saved labels and additions name {named} photos, at most {cap} are used in one fit (a refit counts every saved label, used or not): remove some, or start a new set with `fit` and `overwrite: true`"
+                    )
+                } else {
+                    format!("the sources name {named} photos, at most {cap} are used in one fit: name fewer")
+                },
                 json!({"named": named, "max": cap}),
             ));
         }
@@ -730,8 +747,8 @@ impl Session {
         if overlap > 0 {
             return Err(refuse(DetectorFault::OverlappingClasses, format!("{overlap} photos are in both classes")));
         }
-        let positives = self.detect_class(&pos_named.ids, store, None);
-        let negatives = self.detect_class(&neg_named.ids, store, None);
+        let positives = self.detect_class(&pos_named.ids, store, None, &HashSet::new());
+        let negatives = self.detect_class(&neg_named.ids, store, None, &HashSet::new());
         let sources = json!({"positives": pos_named.frozen, "negatives": neg_named.frozen});
         self.detect_start_fit(FitRequest {
             cmd: C,
@@ -851,8 +868,11 @@ impl Session {
             }
         }
         let (mut add_pos_frozen, mut add_neg_frozen) = (None, None);
+        // the ids `add` names are labels made now: their fingerprints are the photos' current ones
+        let (mut relabel_pos, mut relabel_neg) = (HashSet::new(), HashSet::new());
         if let Some(s) = &add_pos {
             let n = self.detect_named(s, "add.positives", false, &none, seed, store, C)?;
+            relabel_pos.extend(n.ids.iter().copied());
             pos_ids.extend(n.ids);
             add_pos_frozen = Some(n.frozen);
         }
@@ -860,6 +880,7 @@ impl Session {
         let mut shortfall = labels.random_shortfall;
         if let Some(s) = &add_neg {
             let n = self.detect_named(s, "add.negatives", true, &pos_set, seed, store, C)?;
+            relabel_neg.extend(n.ids.iter().copied());
             neg_ids.extend(n.ids);
             if n.shortfall.is_some() {
                 shortfall = n.shortfall;
@@ -880,8 +901,8 @@ impl Session {
         if overlap > 0 {
             return Err(refuse(DetectorFault::OverlappingClasses, format!("{overlap} photos are in both classes")));
         }
-        let positives = self.detect_class(&pos_ids, store, Some(&stored));
-        let negatives = self.detect_class(&neg_ids, store, Some(&stored));
+        let positives = self.detect_class(&pos_ids, store, Some(&stored), &relabel_pos);
+        let negatives = self.detect_class(&neg_ids, store, Some(&stored), &relabel_neg);
         // a refit never lowers `restricted`
         let restricted = old.restricted || labels.restricted;
         let _ = active;
@@ -1042,7 +1063,15 @@ impl Session {
         }
         // the trained flags need this library's label file for this very fit
         let trained: Option<HashSet<u64>> = self.detect_library_dir().and_then(|dir| match files::read_labels(&files::labels_path(&dir, &name)) {
-            Ok(l) if l.fit_id == file.fit_id => Some(l.positives.iter().chain(&l.negatives).map(|(i, _)| *i).collect()),
+            // (a saved label whose photo now has other content is kept for a refit, but this is not that photo)
+            Ok(l) if l.fit_id == file.fit_id => Some(
+                l.positives
+                    .iter()
+                    .chain(&l.negatives)
+                    .filter(|(i, fp)| self.catalog.photo(PhotoId(*i)).is_none_or(|p| super::super::photo_fingerprint(p) == *fp))
+                    .map(|(i, _)| *i)
+                    .collect(),
+            ),
             _ => None,
         });
         let flags = trained.as_ref().map(|t| {

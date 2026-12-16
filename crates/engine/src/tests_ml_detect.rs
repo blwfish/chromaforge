@@ -537,7 +537,7 @@ fn a_stale_tag_refuses_apply_and_refit_rebuilds_a_stale_pipeline_needs_acknowled
 }
 
 #[test]
-fn refit_equals_fit_on_the_edited_labels_and_a_changed_fingerprint_drops_the_label() {
+fn refit_equals_fit_on_the_edited_labels_and_a_changed_fingerprint_keeps_the_label_out_of_training() {
     let mut fx = Fx::new("refit");
     let (pos, neg) = fx.labelled(16, 8);
     assert_eq!(refused(&fx.run("detector.refit", json!({"name": "None"}))), "NoSuchDetector");
@@ -555,7 +555,7 @@ fn refit_equals_fit_on_the_edited_labels_and_a_changed_fingerprint_drops_the_lab
     }
     assert!(!st["result"]["smallData"].as_bool().unwrap(), "16 groups per class, 128 frames: the inner search ran");
     assert_ne!(refit.fit_id, direct.fit_id);
-    // a photo whose file changed: its label is dropped and counted
+    // a photo whose file changed: its label stays, as it was made, and the photo is left out of the training
     let victim = pos[3];
     fx.s.commit(
         "changed on disk",
@@ -572,8 +572,9 @@ fn refit_equals_fit_on_the_edited_labels_and_a_changed_fingerprint_drops_the_lab
     .unwrap();
     let st = fx.run("detector.refit", json!({"name": "Re", "wait": true}));
     assert_eq!(st["state"], "done", "{st}");
-    assert_eq!(st["counts"]["positives"]["notIndexed"], 1, "the changed photo's label is dropped and counted: {st}");
-    assert!(!files::read_labels(&fx.labels_file("Re")).unwrap().positives.iter().any(|(i, _)| *i == victim));
+    assert_eq!(st["counts"]["positives"]["changedFingerprint"], 1, "the changed photo is counted apart: {st}");
+    assert_eq!(st["counts"]["positives"]["notIndexed"], 0, "{st}");
+    assert!(files::read_labels(&fx.labels_file("Re")).unwrap().positives.iter().any(|(i, _)| *i == victim));
     // no label file in this library
     std::fs::remove_file(fx.labels_file("Re")).unwrap();
     assert_eq!(refused(&fx.run("detector.refit", json!({"name": "Re"}))), "NoLabelFile");
@@ -1793,4 +1794,189 @@ fn a_very_full_trash_is_emptied_in_bounded_passes() {
     assert_eq!((names(&models_trash).len(), names(&label_trash).len()), (1, 1));
     let r = empty(&mut fx);
     assert_eq!((r["deleted"].clone(), r["truncated"].clone()), (json!(2), json!(false)), "{r}");
+}
+
+// ----- a refit keeps every saved label
+
+/// The ways a labelled photo can stop being usable, and back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gone {
+    Deleted,
+    Local,
+    Unknown,
+    Changed,
+}
+
+impl Gone {
+    fn count_key(self) -> &'static str {
+        match self {
+            Gone::Deleted => "skippedDeleted",
+            Gone::Local => "skippedLocal",
+            Gone::Unknown => "unknownIds",
+            Gone::Changed => "changedFingerprint",
+        }
+    }
+
+    /// Makes `id` unusable this way; returns what brings it back.
+    fn apply(self, fx: &mut Fx, id: u64) -> Op {
+        let id = PhotoId(id);
+        let photo = fx.s.catalog.photo(id).unwrap().clone();
+        let content = |width, height, file_size, content_hash| Op::SetContent {
+            id,
+            width,
+            height,
+            file_size,
+            content_hash,
+            preview_only: None,
+            preview_checked: String::new(),
+        };
+        let (op, back) = match self {
+            Gone::Deleted => (Op::SetDeleted { id, deleted: true }, Op::SetDeleted { id, deleted: false }),
+            Gone::Local => (Op::SetLocal { id, local: true }, Op::SetLocal { id, local: false }),
+            Gone::Unknown => (Op::RemovePhoto { id }, Op::AddPhoto { photo: Box::new((*photo).clone()) }),
+            Gone::Changed => (
+                content(photo.width, photo.height, 999, Some("other content".into())),
+                content(photo.width, photo.height, photo.file_size, photo.content_hash.clone()),
+            ),
+        };
+        fx.s.commit("gone", op).unwrap();
+        back
+    }
+}
+
+fn refit(fx: &mut Fx, extra: Value) -> Value {
+    let mut p = json!({"name": "Keep", "wait": true});
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    fx.run("detector.refit", p)
+}
+
+fn saved(fx: &Fx) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let l = files::read_labels(&fx.labels_file("Keep")).unwrap();
+    (l.positives, l.negatives)
+}
+
+#[test]
+fn a_label_survives_two_refits_while_its_photo_is_unusable_and_counts_again_after() {
+    for gone in [Gone::Deleted, Gone::Local, Gone::Unknown, Gone::Changed] {
+        let mut fx = Fx::new(&format!("keep-{gone:?}"));
+        let (pos, neg) = fx.labelled(12, 10);
+        fx.fit("Keep", &pos, &neg);
+        let labels = saved(&fx);
+        assert_eq!((labels.0.len(), labels.1.len()), (120, 120));
+        let vectors: Vec<(u64, u64, Vec<f32>)> = [pos[5], neg[25]]
+            .into_iter()
+            .map(|i| {
+                let fp = super::super::photo_fingerprint(fx.s.catalog.photo(PhotoId(i)).unwrap());
+                (i, fp, fx.s.ml.store.as_ref().unwrap().get(i, fp).unwrap().to_vec())
+            })
+            .collect();
+        // one photo of each class goes
+        let back = [gone.apply(&mut fx, pos[5]), gone.apply(&mut fx, neg[25])];
+        for round in 1..=2 {
+            let st = refit(&mut fx, json!({}));
+            assert_eq!(st["state"], "done", "{gone:?} {round}: {st}");
+            for class in ["positives", "negatives"] {
+                let c = &st["counts"][class];
+                assert_eq!(c[gone.count_key()], 1, "{gone:?} {round} {class}: {st}");
+                assert_eq!(
+                    (c["featurised"].clone(), c["notIndexed"].clone(), c["requested"].clone()),
+                    (json!(119), json!(0), json!(120)),
+                    "{gone:?}: {st}"
+                );
+            }
+            assert_eq!(saved(&fx), labels, "{gone:?} {round}: every label is there, with the fingerprint it was made on");
+        }
+        for op in back {
+            fx.s.commit("back", op).unwrap();
+        }
+        if gone == Gone::Changed {
+            // a replaced file loses its vector (`content_replaced`), also when it is put back: index it again
+            let store = fx.s.ml.store.as_mut().unwrap();
+            for (i, fp, v) in vectors {
+                assert!(store.get(i, fp).is_none());
+                store.insert(i, fp, v).unwrap();
+            }
+        }
+        let st = refit(&mut fx, json!({}));
+        for class in ["positives", "negatives"] {
+            let c = &st["counts"][class];
+            assert_eq!((c["featurised"].clone(), c[gone.count_key()].clone()), (json!(120), json!(0)), "{gone:?} back: {st}");
+        }
+        assert_eq!(saved(&fx), labels);
+    }
+}
+
+#[test]
+fn a_refused_refit_leaves_the_label_file_as_it_is() {
+    let mut fx = Fx::new("keeprefused");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.run("detector.fit", json!({"name": "Keep", "positives": {"ids": &pos}, "negatives": {"ids": &neg}, "restricted": true, "wait": true}));
+    refit(&mut fx, json!({})); // so that there is a `.prev` generation to leave alone as well
+    let label = fx.labels_file("Keep");
+    let prev = files::prev_path(&label);
+    let detector = fx.detector_file("Keep");
+    let bytes = |p: &std::path::Path| std::fs::read(p).unwrap();
+    let before = (bytes(&label), bytes(&prev), bytes(&detector));
+    // nearly every positive is deleted: too few to train on
+    let ops: Vec<Op> = pos[..110].iter().map(|i| Op::SetDeleted { id: PhotoId(*i), deleted: true }).collect();
+    fx.s.commit("delete", Op::Batch { ops }).unwrap();
+    let r = refit(&mut fx, json!({}));
+    assert_eq!(refused(&r), "TooFewExamples", "{r}");
+    assert_eq!((bytes(&label), bytes(&prev), bytes(&detector)), before);
+    // the fit cap counts every saved label, and says how to start over
+    fx.s.ml.detect.limits.fit.max_frames = 239;
+    let r = refit(&mut fx, json!({}));
+    assert_eq!(refused(&r), "ScopeTooLarge", "{r}");
+    assert!(r["message"].as_str().unwrap().contains("overwrite"), "{r}");
+    assert_eq!((bytes(&label), bytes(&prev), bytes(&detector)), before);
+    fx.s.ml.detect.limits.fit.max_frames = 240;
+    let ops: Vec<Op> = pos[..100].iter().map(|i| Op::SetDeleted { id: PhotoId(*i), deleted: false }).collect();
+    fx.s.commit("restore", Op::Batch { ops }).unwrap();
+    let st = refit(&mut fx, json!({}));
+    assert_eq!(st["state"], "done", "exactly at the cap, with ten still deleted: {st}");
+    assert_eq!(st["result"]["restricted"], true, "restricted is inherited as before");
+    assert!(files::read_labels(&label).unwrap().restricted);
+    assert_eq!(saved(&fx).0.len(), 120);
+    // a fresh `fit` with `overwrite` is how stale entries are cleared: it is exactly its sources
+    fx.fit_overwrite("Keep", &pos, &neg);
+    assert_eq!(saved(&fx).0.len(), 110);
+}
+
+#[test]
+fn only_remove_takes_a_label_out_and_add_labels_a_changed_photo_as_it_is_now() {
+    let mut fx = Fx::new("keepedit");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Keep", &pos, &neg);
+    let old = saved(&fx).0;
+    let fp_of = |v: &[(u64, u64)], id: u64| v.iter().find(|(i, _)| *i == id).map(|(_, f)| *f);
+    let _ = Gone::Deleted.apply(&mut fx, pos[1]);
+    let _ = Gone::Changed.apply(&mut fx, pos[2]);
+    let now = super::super::photo_fingerprint(fx.s.catalog.photo(PhotoId(pos[2])).unwrap());
+    assert_ne!(Some(now), fp_of(&old, pos[2]));
+    // the changed photo has a vector of its own now, but nobody has labelled it
+    fx.s.ml.store.as_mut().unwrap().insert(pos[2], now, vec![1.0, 0.0, 0.0, 0.0]).unwrap();
+    let r = fx.run("detector.apply", json!({"name": "Keep", "ids": [pos[0], pos[2]], "wait": true}));
+    let ranked = fx.run("detector.status", json!({"job": r["job"], "include": "ranked"}))["result"]["ranked"].clone();
+    let trained = |id: u64| ranked.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap()["trained"].clone();
+    assert_eq!((trained(pos[0]), trained(pos[2])), (json!(true), json!(false)), "a kept label does not mark other content as trained on");
+    let st = refit(&mut fx, json!({}));
+    assert_eq!(st["counts"]["positives"]["changedFingerprint"], 1, "{st}");
+    assert_eq!(fp_of(&saved(&fx).0, pos[2]), fp_of(&old, pos[2]), "never re-stamped by a refit");
+    // naming it again labels the photo as it is now; `remove` takes a deleted photo's label out by id
+    let st = refit(&mut fx, json!({"add": {"positives": {"ids": [pos[2]]}}, "remove": {"positives": {"ids": [pos[1]]}}}));
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["counts"]["positives"]["changedFingerprint"], 0, "{st}");
+    let after = saved(&fx).0;
+    assert_eq!(fp_of(&after, pos[2]), Some(now));
+    assert_eq!(fp_of(&after, pos[1]), None);
+    assert_eq!(after.len(), 119);
+    // an add of a photo that cannot be used keeps the label it already has, and makes none where there is none
+    let _ = Gone::Deleted.apply(&mut fx, pos[3]);
+    let st = refit(&mut fx, json!({"add": {"positives": {"ids": [pos[3], 999_999]}}}));
+    assert_eq!(st["counts"]["positives"]["unknownIds"], 1, "{st}");
+    let last = saved(&fx).0;
+    assert_eq!(fp_of(&last, pos[3]), fp_of(&old, pos[3]));
+    assert_eq!(last.len(), 119);
 }
