@@ -1980,3 +1980,215 @@ fn only_remove_takes_a_label_out_and_add_labels_a_changed_photo_as_it_is_now() {
     assert_eq!(fp_of(&last, pos[3]), fp_of(&old, pos[3]));
     assert_eq!(last.len(), 119);
 }
+
+// ----- best match is one order among others, and the scores go with the ranking
+
+/// The shown photos.
+fn shown(fx: &mut Fx) -> Vec<u64> {
+    fx.s.visible_cloned().iter().map(|p| p.0).collect()
+}
+
+/// An apply over everything, shown: the detector's job number and the ids best first.
+fn ranked_view(fx: &mut Fx, top: usize) -> (u64, Vec<u64>, Vec<u64>, Vec<u64>) {
+    let (pos, neg, job) = applied(fx, "Order");
+    fx.run("detector.show", json!({"top": top}));
+    let best = shown(fx);
+    (job, best, pos, neg)
+}
+
+#[test]
+fn another_sort_reorders_the_same_set_and_best_match_brings_the_ranking_back() {
+    let mut fx = Fx::new("bestmatch");
+    let (job, best, ..) = ranked_view(&mut fx, 40);
+    assert_eq!(best.len(), 40);
+    assert_eq!(fx.s.filter.ranked_by, Some(job));
+    assert!(fx.s.rank_order_shown() && fx.s.ranked_list_shown());
+    let only = fx.s.filter.only.clone();
+    let mut by_time = best.clone();
+    by_time.sort_unstable(); // ids were given out in capture order
+    let chip = |fx: &mut Fx| crate::filter_chips(&fx.s.filter, &fx.s.catalog).iter().any(|c| c.label == "Only 40 photos");
+    fx.run("library.sort", json!({"key": "captureDate", "ascending": true}));
+    assert_eq!(shown(&mut fx), by_time, "the same photos by capture time");
+    assert!(!fx.s.filter.ordered_only && !fx.s.rank_order_shown());
+    assert!(fx.s.ranked_list_shown() && fx.s.filter.only == only && chip(&mut fx), "the set and its chip stay");
+    // the direction alone re-orders it too
+    fx.run("library.sort", json!({"ascending": false}));
+    let mut reversed = by_time.clone();
+    reversed.reverse();
+    assert_eq!(shown(&mut fx), reversed);
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    assert_eq!(shown(&mut fx), best, "exactly the ranking's order");
+    assert_eq!((fx.s.sort.key, fx.s.sort.ascending), (lcc_catalog::SortKey::CaptureDate, false), "the chosen sort is kept for after");
+    // a direction from best match leaves it, on the sort kept underneath
+    fx.run("library.sort", json!({"ascending": true}));
+    assert_eq!(shown(&mut fx), by_time);
+    // Best match is one undoable view step, like any other order
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    fx.run("edit.undo", json!({}));
+    assert!(!fx.s.filter.ordered_only);
+    // a shuffle is another order as well
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    fx.run("library.shuffle", json!({"seed": 5}));
+    assert!(!fx.s.filter.ordered_only && fx.s.ranked_list_shown());
+    // only a date grouping keeps best match
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    fx.run("library.sort", json!({"group": "day"}));
+    assert!(fx.s.filter.ordered_only);
+    assert_eq!(shown(&mut fx), best);
+    // Clear Filter ends it all
+    fx.run("library.clearFilter", json!({}));
+    assert!(fx.s.filter.ranked_by.is_none() && !fx.s.filter.ordered_only);
+    assert!(fx.s.execute("library.sort", &json!({"key": "bestMatch"})).is_err());
+}
+
+#[test]
+fn best_match_is_refused_without_a_ranking_and_has_no_direction() {
+    let mut fx = Fx::new("nobest");
+    let (pos, _neg) = fx.labelled(12, 10);
+    let refused_sort = |fx: &mut Fx| fx.s.execute("library.sort", &json!({"key": "bestMatch"})).is_err();
+    assert!(refused_sort(&mut fx), "nothing is ranked");
+    // a list that is not a detector's ranking (Find Similar, a script's `only`)
+    fx.s.show_only(pos[..5].iter().map(|i| PhotoId(*i)).collect());
+    assert!(refused_sort(&mut fx));
+    let (_job, ..) = ranked_view(&mut fx, 10);
+    for bad in [json!({"key": "bestMatch", "ascending": true}), json!({"key": "bestMatch", "seed": 1}), json!({"key": "bestMatch", "group": "week"})]
+    {
+        assert!(fx.s.execute("library.sort", &bad).is_err(), "{bad}");
+    }
+    assert!(!refused_sort(&mut fx));
+    // a script that sets its own list takes the ranking away with it
+    fx.run("library.filter", json!({"only": [pos[0], pos[1]]}));
+    assert!(fx.s.filter.ranked_by.is_none() && !fx.s.filter.ordered_only && refused_sort(&mut fx));
+    // while other filters on top of a ranking keep it
+    let (..) = ranked_view(&mut fx, 10);
+    fx.run("library.filter", json!({"rating": 1, "ratingOp": "atLeast"}));
+    assert!(fx.s.filter.ranked_by.is_some() && fx.s.filter.ordered_only);
+}
+
+#[test]
+fn a_stack_is_collapsed_again_under_a_sort_and_open_in_best_match() {
+    let mut fx = Fx::new("beststack");
+    let (pos, neg, _job) = applied(&mut fx, "Order");
+    fx.run("library.select", json!({"ids": &pos[..3], "active": pos[0]}));
+    fx.run("stack.group", json!({"ids": &pos[..3], "collapsed": true}));
+    fx.run("detector.show", json!({"top": 400}));
+    let members = |v: &[u64]| v.iter().filter(|i| pos[..3].contains(i)).count();
+    assert_eq!(members(&shown(&mut fx)), 3, "best match shows every member where it ranks");
+    fx.run("library.sort", json!({"key": "captureDate", "ascending": true}));
+    assert_eq!(members(&shown(&mut fx)), 1, "a sort shows the stack as it shows it everywhere");
+    assert_eq!(shown(&mut fx).len(), pos.len() + neg.len() - 2);
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    assert_eq!(members(&shown(&mut fx)), 3);
+}
+
+#[test]
+fn sources_custom_order_date_headers_and_the_ranking() {
+    let mut fx = Fx::new("bestsource");
+    let (pos, _neg, _job) = applied(&mut fx, "Order");
+    fx.run("library.select", json!({"ids": &pos[..4], "active": pos[0]}));
+    let album = fx.run("album.create", json!({"name": "Mine", "addSelected": true}))["id"].as_u64().unwrap();
+    fx.run("detector.show", json!({"top": 30}));
+    let best = shown(&mut fx);
+    // no date headers over best match; they are back with a date sort
+    assert_eq!(fx.run("library.groups", json!({"by": "day"})), json!([]));
+    fx.run("library.sort", json!({"key": "captureDate"}));
+    assert!(!fx.run("library.groups", json!({"by": "day"})).as_array().unwrap().is_empty());
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    // Custom Order has nothing to sort in All Photos: refused, and best match stays
+    assert!(fx.s.execute("library.sort", &json!({"key": "custom"})).is_err());
+    assert!(fx.s.filter.ordered_only);
+    assert_eq!(shown(&mut fx), best);
+    // in a collection it is one more order to choose
+    fx.run("library.source", json!({"kind": "album", "id": album}));
+    fx.run("detector.show", json!({"top": 30}));
+    fx.run("library.sort", json!({"key": "custom"}));
+    assert_eq!((fx.s.sort.key, fx.s.filter.ordered_only), (lcc_catalog::SortKey::Custom, false));
+    fx.run("library.sort", json!({"key": "captureDate"}));
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    // Recently Added keeps its own order and its headers
+    fx.s.source = crate::LibrarySource::RecentlyAdded;
+    assert!(!fx.s.rank_order_shown() && !fx.s.source_keeps_rank() && fx.s.ranked_list_shown());
+    assert!(!fx.run("library.groups", json!({"by": "day"})).as_array().unwrap().is_empty());
+    // the ranking is remembered with its source like the rest of the filter
+    fx.s.source = crate::LibrarySource::All;
+    fx.s.remember_filters = true;
+    fx.s.lock_filters = false;
+    fx.run("library.clearFilter", json!({}));
+    fx.run("detector.show", json!({"top": 30}));
+    fx.run("library.source", json!({"kind": "recentlyAdded"}));
+    assert!(!fx.s.ranked_list_shown());
+    fx.run("library.source", json!({"kind": "all"}));
+    assert_eq!(shown(&mut fx), best);
+    assert!(fx.s.rank_order_shown());
+}
+
+#[test]
+fn saved_rules_carry_no_ranking() {
+    let mut fx = Fx::new("bestsaved");
+    let (..) = ranked_view(&mut fx, 6);
+    fx.run("library.filter", json!({"rating": 0, "kind": "image"}));
+    assert!(fx.s.filter.ranked_by.is_some() && fx.s.filter.ordered_only);
+    fx.run("filter.savePreset", json!({"name": "P"}));
+    let preset = serde_json::to_string(&fx.s.filter_presets).unwrap();
+    assert!(!preset.contains("rankedBy") && !preset.contains("orderedOnly"), "{preset}");
+    // a smart collection from the ranked view, and rules given by hand, store neither field
+    let a = fx.run("album.createSmart", json!({"name": "From view"}))["id"].as_u64().unwrap();
+    let b =
+        fx.run("album.createSmart", json!({"name": "By hand", "rules": {"rating": 1, "orderedOnly": true, "rankedBy": 3}}))["id"].as_u64().unwrap();
+    for id in [a, b] {
+        let rules = fx.s.catalog.album(AlbumId(id)).unwrap().smart.clone().unwrap();
+        assert!(!rules.ordered_only && rules.ranked_by.is_none(), "{rules:?}");
+        let text = serde_json::to_string(&rules).unwrap();
+        assert!(!text.contains("rankedBy") && !text.contains("orderedOnly"), "{text}");
+    }
+}
+
+#[test]
+fn scores_are_the_results_scores_and_only_while_they_are_held() {
+    let mut fx = Fx::new("scores");
+    let (job, best, pos, neg) = ranked_view(&mut fx, 50);
+    let ranked = fx.run("detector.status", json!({"job": job, "include": "ranked", "limit": 1000}))["result"]["ranked"].clone();
+    let scores = fx.s.detector_shown_scores().expect("scores of the shown ranking");
+    for r in ranked.as_array().unwrap() {
+        let id = PhotoId(r["id"].as_u64().unwrap());
+        assert_eq!(scores.get(&id).copied(), r["score"].as_f64(), "{id:?}");
+    }
+    assert!(best.iter().all(|i| scores.contains_key(&PhotoId(*i))));
+    // another order keeps them
+    fx.run("library.sort", json!({"key": "fileName"}));
+    assert!(fx.s.detector_shown_scores().is_some());
+    // no ranking shown: none
+    fx.run("library.clearFilter", json!({}));
+    assert!(fx.s.detector_shown_scores().is_none());
+    fx.run("detector.show", json!({"top": 50}));
+    assert!(fx.s.detector_shown_scores().is_some());
+    // a later apply replaces the held result: the shown set is the old job's, so it has none (never the new one's)
+    let other = fx.run("detector.apply", json!({"name": "Order", "ids": all(&pos, &neg), "wait": true}));
+    assert_eq!(other["state"], "done");
+    assert!(fx.s.detector_shown_scores().is_none());
+    assert!(fx.s.ranked_list_shown(), "the order can still be brought back: it is in the list");
+    fx.run("detector.show", json!({"top": 50}));
+    assert!(fx.s.detector_shown_scores().is_some());
+    fx.run("detector.discard", json!({}));
+    assert!(fx.s.detector_shown_scores().is_none(), "discarded");
+    fx.run("library.sort", json!({"key": "fileName"}));
+    fx.run("library.sort", json!({"key": "bestMatch"}));
+    // another model: none
+    let (..) =
+        (fx.run("detector.apply", json!({"name": "Order", "ids": all(&pos, &neg), "wait": true})), fx.run("detector.show", json!({"top": 50})));
+    assert!(fx.s.detector_shown_scores().is_some());
+    let src2 = fx.dir.join("clip-src2");
+    lcc_ml::Clip::write_synthetic_dir(&src2, "test-clip-2").unwrap();
+    fx.run("ml.models.install", json!({"path": src2.to_string_lossy(), "acknowledged": true}));
+    fx.run("ml.models.select", json!({"id": "test-clip-2"}));
+    assert!(fx.s.detector_shown_scores().is_none(), "another model");
+    fx.run("ml.models.select", json!({"id": "test-clip"}));
+    assert!(fx.s.detector_shown_scores().is_some());
+    // another library: none, whatever filter it is given
+    let kept = fx.s.filter.clone();
+    let third = fx.dir.join("lib3");
+    fx.s.open_library(&third, false).unwrap();
+    assert!(fx.s.detector_shown_scores().is_none());
+    fx.s.filter = kept;
+    assert!(fx.s.detector_shown_scores().is_none(), "the held ranking belongs to the other library");
+}

@@ -26,7 +26,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let mut rule = s.filter.clone();
     rule.only.clear();
     rule.only_none = false;
-    rule.ordered_only = false;
+    rule.forget_rank();
     if rule == Filter::default() {
         return Err(bad(C, "the filter is empty: set some filters first"));
     }

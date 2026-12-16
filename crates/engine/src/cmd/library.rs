@@ -1068,6 +1068,23 @@ fn walk_sources(s: &mut Session, dir: i32) -> Result<Value> {
     Err(bad(c, if dir < 0 { "no earlier source can be shown" } else { "no later source can be shown" }))
 }
 
+/// `library.sort {key: bestMatch}`: the shown ranking in its own order again. The sort the user chose is left as it
+/// is, so nothing new is saved with the view.
+fn sort_best_match(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "library.sort";
+    if !s.ranked_list_shown() {
+        return Err(bad(C, "Best match is the order of a detector's ranking: show one first (`detector.show`)"));
+    }
+    if ["ascending", "seed"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+        return Err(bad(C, "Best match has no direction and no shuffle"));
+    }
+    if let Some(g) = str_param(p, "group") {
+        s.sort.group = GroupBy::parse(g).ok_or_else(|| bad(C, "group must be auto|none|day|month|year"))?;
+    }
+    s.filter.ordered_only = true;
+    Ok(Value::Null)
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         // ---- view source / filter / sort
@@ -1285,6 +1302,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let sets_semantic = p.get("semantic").is_some();
                 let sets_only = p.get("only").is_some();
+                // a list given here is not the ranking that was shown, unless the caller says which it is
+                if sets_only && p.get("rankedBy").is_none() {
+                    f.ranked_by = None;
+                    if p.get("orderedOnly").is_none() {
+                        f.ordered_only = false;
+                    }
+                }
                 s.filter = f;
                 if sets_semantic {
                     if let Some(q) = s.filter.semantic.clone() {
@@ -1294,7 +1318,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     } else if !sets_only {
                         s.filter.only.clear();
                         s.filter.only_none = false;
-                        s.filter.ordered_only = false;
+                        s.filter.forget_rank();
                         #[cfg(not(target_arch = "wasm32"))]
                         {
                             s.ml.last_query = None;
@@ -1482,9 +1506,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sort",
             ["View", "Sort"],
             None,
-            "{key?: captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending)|aiAesthetic (the AI aesthetic score, `ml.aesthetic.*`; unscored photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
+            "{key?: bestMatch (only while a detector's ranked results are shown: the order of the ranking, without changing the sort; no `ascending` or `seed`; any other key, `ascending` or `seed` re-orders the same photos) | captureDate|importDate|editDate|fileName|rating|fileSize|random|custom (Custom Order: the order set by hand in a regular collection, or in one folder of the Folders panel shown as its own photos: nothing below it, or Show Photos in Subfolders off)|quality (the Image Quality Scanner's score; unscanned photos first ascending, last descending)|aiAesthetic (the AI aesthetic score, `ml.aesthetic.*`; unscored photos first ascending, last descending), ascending?: bool, group?: auto|none|day|month|year, seed?: u64 (the shuffle `random` gives)}",
             always,
             |s, p| {
+                if p.get("key").and_then(Value::as_str) == Some("bestMatch") {
+                    return sort_best_match(s, p);
+                }
                 let key: SortKey = match p.get("key") {
                     Some(k) => serde_json::from_value(k.clone()).map_err(|e| bad("library.sort", e.to_string()))?,
                     None => s.sort.key,
@@ -1496,8 +1523,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut seed = seed_param(p, "library.sort", s.sort.seed)?;
                 let explicit = p.get("seed").is_some_and(|v| !v.is_null());
                 let mut ascending = bool_or(p, "ascending", s.sort.ascending);
+                // choosing an order (not only a date grouping) leaves best match; the photos shown stay
+                let chooses_order = ["key", "ascending", "seed"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
+                let was_ranked = s.filter.ordered_only;
+                if chooses_order {
+                    s.filter.ordered_only = false;
+                }
                 if key == SortKey::Custom && s.sort.key != SortKey::Custom {
                     let Some(t) = s.custom_order_source() else {
+                        s.filter.ordered_only = was_ranked;
                         return Err(bad(
                             "library.sort",
                             if s.source == LibrarySource::LibraryFolder && s.folder_subfolders {
@@ -1577,6 +1611,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     prev => next_seed(prev, &(s.clock)()),
                 };
                 s.sort = Sort { key: SortKey::Random, seed, ..s.sort };
+                s.filter.ordered_only = false;
                 s.sort_before_custom = None;
                 ok()
             }
@@ -1586,9 +1621,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Date Groups",
             [],
             None,
-            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count}] date headers of the grid",
+            "{by?: day|month|year (default: the sort's grouping; auto = day)} → [{key, label, start, count}] date headers of the grid (none while a detector's ranking is shown in best-match order)",
             always,
             |s, p| {
+                if s.rank_order_shown() {
+                    return Ok(json!([]));
+                }
                 let by = match str_param(p, "by") {
                     Some(g) => GroupBy::parse(g).ok_or_else(|| bad("library.groups", "by must be auto|none|day|month|year"))?,
                     None => s.sort.group,
@@ -3305,7 +3343,9 @@ pub(crate) fn merge_rules(
     cat: &lcc_catalog::Catalog,
     owner: Option<AlbumId>,
 ) -> Result<lcc_catalog::Filter> {
-    let f = merge_filter(base, patch, c)?;
+    let mut f = merge_filter(base, patch, c)?;
+    // saved as a rule, never a ranking
+    f.forget_rank();
     check_memories_fields(&f)?;
     // only rules this change sets are checked: one that stopped checking since (its album was
     // deleted) doesn't block editing the album's other settings
@@ -3378,6 +3418,8 @@ fn view_rules(s: &Session) -> lcc_catalog::Filter {
     if rules.album.is_some_and(|a| s.catalog.album(a).is_none()) {
         rules.album = None;
     }
+    // a smart collection is a rule, saved in the catalog: not a ranking
+    rules.forget_rank();
     rules
 }
 

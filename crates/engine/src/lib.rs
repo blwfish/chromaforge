@@ -2494,15 +2494,16 @@ impl Session {
     pub fn show_only(&mut self, photos: Vec<lcc_catalog::PhotoId>) {
         self.shelved_filter = None;
         self.filter.only_none = photos.is_empty();
-        self.filter.ordered_only = false;
+        self.filter.forget_rank();
         self.filter.only = photos;
     }
 
-    /// Shows `photos` in this order, best first, under any sort (`detector.show`): the ranked view. Like [`Session::show_only`]
+    /// Shows `photos`, the ranking job `job` made, in this order, best first, under any sort (`detector.show`): the ranked
+    /// view. Another sort re-orders the same photos and `library.sort {key: bestMatch}` brings the order back. Like [`Session::show_only`]
     /// it forgets a filter put aside by Enable Filters, and it also clears the semantic search (its query and the cached
     /// embedding the indexing pump would refresh `only` from), so a later `ml.index` does not overwrite the list. The
     /// source, the other filters and the selection stay as they are: `only` is ANDed with them. An empty list shows nothing.
-    pub fn show_ranked(&mut self, photos: Vec<lcc_catalog::PhotoId>) {
+    pub fn show_ranked(&mut self, photos: Vec<lcc_catalog::PhotoId>, job: u64) {
         self.shelved_filter = None;
         self.filter.semantic = None;
         #[cfg(not(target_arch = "wasm32"))]
@@ -2511,6 +2512,7 @@ impl Session {
         }
         self.filter.only_none = photos.is_empty();
         self.filter.ordered_only = !photos.is_empty();
+        self.filter.ranked_by = (!photos.is_empty()).then_some(job);
         self.filter.only = photos;
     }
 
@@ -2547,9 +2549,30 @@ impl Session {
             self.filter.album = None;
         }
         // the ranked view needs a list to rank: whatever emptied `only` (a chip, `library.filter`, a preset) ends it
-        if self.filter.ordered_only && self.filter.only.is_empty() {
-            self.filter.ordered_only = false;
+        if self.filter.only.is_empty() && (self.filter.ordered_only || self.filter.ranked_by.is_some()) {
+            self.filter.forget_rank();
         }
+    }
+
+    /// Whether the shown source follows a list's own order: Recently Added re-sorts by import and a published collection
+    /// by section, keeping their own headers.
+    pub fn source_keeps_rank(&self) -> bool {
+        match &self.source {
+            LibrarySource::RecentlyAdded => false,
+            #[cfg(not(target_arch = "wasm32"))]
+            LibrarySource::Album(a) => cmd::publish::sections(self, *a).is_none(),
+            _ => true,
+        }
+    }
+
+    /// The grid is in best-match order now (no date headers over it).
+    pub fn rank_order_shown(&self) -> bool {
+        self.filter.ordered_only && !self.filter.only.is_empty() && self.source_keeps_rank()
+    }
+
+    /// The shown set carries a detector's ranking, whatever order it is in: "Best match" can be chosen.
+    pub fn ranked_list_shown(&self) -> bool {
+        self.filter.ranked_by.is_some() && !self.filter.only.is_empty()
     }
 
     /// Photos shown in the grid/filmstrip for the current source, filter and sort.

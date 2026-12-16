@@ -451,10 +451,10 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
         add(format!("Rules: {}", rs.describe_with(cat)), json!({"ruleSet": Null}));
     }
     if let Some(q) = f.semantic.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-        add(format!("AI search: “{q}”"), json!({"semantic": Null, "only": [], "onlyNone": false, "orderedOnly": false}));
+        add(format!("AI search: “{q}”"), json!({"semantic": Null, "only": [], "onlyNone": false, "orderedOnly": false, "rankedBy": Null}));
     } else if f.only_none || !f.only.is_empty() {
         let n = if f.only_none { 0 } else { f.only.len() };
-        add(format!("Only {n} photos"), json!({"only": [], "onlyNone": false, "orderedOnly": false}));
+        add(format!("Only {n} photos"), json!({"only": [], "onlyNone": false, "orderedOnly": false, "rankedBy": Null}));
     }
     v
 }

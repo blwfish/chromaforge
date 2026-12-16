@@ -1989,7 +1989,7 @@ impl Session {
         if let Ok(hits) = store.search(&cached.vec, cached.top_k, cached.threshold, Some(&allowed)) {
             let ids: Vec<PhotoId> = hits.into_iter().map(|h| PhotoId(h.photo_id)).collect();
             self.filter.only_none = ids.is_empty();
-            self.filter.ordered_only = false;
+            self.filter.forget_rank();
             self.filter.only = ids;
         }
     }
@@ -2421,7 +2421,7 @@ impl Session {
             self.filter.semantic = None;
             self.filter.only.clear();
             self.filter.only_none = false;
-            self.filter.ordered_only = false;
+            self.filter.forget_rank();
             self.ml.last_query = None;
             return Ok(Vec::new());
         };
@@ -2435,7 +2435,7 @@ impl Session {
             self.filter.semantic = Some(text);
             self.filter.only.clear();
             self.filter.only_none = true;
-            self.filter.ordered_only = false;
+            self.filter.forget_rank();
             self.ml.last_query = None;
             return Ok(Vec::new());
         }
@@ -2456,7 +2456,7 @@ impl Session {
         self.filter.semantic = Some(text.clone());
         self.filter.only = hits.iter().map(|h| PhotoId(h.photo_id)).collect();
         self.filter.only_none = self.filter.only.is_empty();
-        self.filter.ordered_only = false;
+        self.filter.forget_rank();
         self.ml.last_query = Some(CachedQuery { text, tag, vec: qvec, top_k, threshold });
         Ok(hits)
     }
@@ -2546,7 +2546,7 @@ impl Session {
             self.filter.semantic = Some(text.clone());
             self.filter.only = hits.iter().map(|h| PhotoId(h.photo_id)).collect();
             self.filter.only_none = self.filter.only.is_empty();
-            self.filter.ordered_only = false;
+            self.filter.forget_rank();
             self.ml.last_query = Some(CachedQuery { text: text.clone(), tag, vec: qvec, top_k, threshold });
             self.reconcile_view();
             self.save_view();
@@ -2581,7 +2581,7 @@ impl Session {
             self.filter.semantic = None;
             self.filter.only.clear();
             self.filter.only_none = false;
-            self.filter.ordered_only = false;
+            self.filter.forget_rank();
             self.ml.last_query = None;
             return Ok(Vec::new());
         }
@@ -2725,6 +2725,10 @@ impl Session {
 
     pub(crate) fn detector_rename(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("detector.rename", "user-trained detectors are not available in the web build"))
+    }
+
+    pub fn detector_shown_scores(&mut self) -> Option<std::sync::Arc<std::collections::HashMap<lcc_catalog::PhotoId, f64>>> {
+        None
     }
 
     pub(crate) fn detector_empty_trash(&mut self, _p: &Value) -> crate::Result<Value> {

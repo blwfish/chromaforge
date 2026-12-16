@@ -41,10 +41,15 @@ pub struct Filter {
     /// Explicit empty result (since empty `only` means unconstrained).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub only_none: bool,
-    /// The grid shows `only` in the list's own order, best first, under any sort (a detector's ranking, `detector.show`).
-    /// Inert while `only` is empty. Never written when false.
+    /// The grid shows `only` in the list's own order, best first, whatever the sort (the "Best match" order). Choosing a
+    /// sort clears it and keeps the list. Inert while `only` is empty. Never written when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ordered_only: bool,
+    /// `only` is a detector's ranking, best first (`detector.show`; the number of the job that scored it): "Best match" can
+    /// bring its order back after another sort, and its scores can be shown while the job's result is held. Never written
+    /// when unset, and never saved with a preset or a smart collection (an older build would not read it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranked_by: Option<u64>,
     /// Semantic search query (`LR-FILT-SEARCH-AI`); results stored in `only`/`only_none`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub semantic: Option<String>,
@@ -1039,6 +1044,13 @@ impl Tally {
 }
 
 impl Filter {
+    /// `only` is no longer (or not yet) a ranking: whoever replaces or empties the list, or saves the filter as a rule,
+    /// calls this.
+    pub fn forget_rank(&mut self) {
+        self.ordered_only = false;
+        self.ranked_by = None;
+    }
+
     /// This filter without the quick culling filters (stars, flags, colour labels): what the filter
     /// bar counts its photos in, so "Picked 47" stays readable while only the picks are shown.
     pub fn without_quick(&self) -> Filter {

@@ -300,6 +300,8 @@ pub(crate) struct HeldApply {
     pub library: Arc<()>,
     pub tag: String,
     pub ranked: Vec<Ranked>,
+    /// The display score of every ranked photo, made once with the ranking, for the grid's badges.
+    pub scores: Arc<HashMap<PhotoId, f64>>,
 }
 
 #[derive(Default)]
@@ -504,7 +506,8 @@ impl Session {
                     );
                 }
                 let (excluded, unscorable) = (done.excluded_trained, done.unscorable);
-                let held = HeldApply { job, detector, library, tag, ranked: done.ranked };
+                let scores = Arc::new(done.ranked.iter().map(|r| (r.id, jobs::score_of(r.z))).collect());
+                let held = HeldApply { job, detector, library, tag, ranked: done.ranked, scores };
                 if let Some(old) = self.ml.detect.apply_slot.replace(held) {
                     self.detect_result_gone(old.job, false);
                 }

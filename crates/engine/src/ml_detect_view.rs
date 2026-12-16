@@ -104,15 +104,15 @@ impl Session {
         let returned = ids.len();
         let shown: HashSet<PhotoId> = ids.iter().map(|(i, _)| *i).collect();
         let detector = self.ml.detect.apply_slot.as_ref().map(|h| h.detector.clone()).unwrap_or_default();
-        self.show_ranked(ids.into_iter().map(|(i, _)| i).collect());
+        self.show_ranked(ids.into_iter().map(|(i, _)| i).collect(), id);
         let visible_count = self.visible().iter().filter(|i| shown.contains(i)).count();
         let mut rest = self.filter.clone();
         rest.only.clear();
         rest.only_none = false;
-        rest.ordered_only = false;
+        rest.forget_rank();
         let other_filters = rest != lcc_catalog::Filter::default();
         let source_restricts = self.source != crate::LibrarySource::All;
-        let rank_honoured = self.detect_rank_honoured();
+        let rank_honoured = self.source_keeps_rank();
         let mut out = json!({
             "job": id,
             "detector": detector,
@@ -139,15 +139,17 @@ impl Session {
         Ok(out)
     }
 
-    /// Whether the current source shows the ranked order: Recently Added re-sorts by import, a published collection by
-    /// section; everything else follows the list.
-    fn detect_rank_honoured(&self) -> bool {
-        use crate::LibrarySource as S;
-        match &self.source {
-            S::RecentlyAdded => false,
-            S::Album(a) => crate::cmd::publish::sections(self, *a).is_none(),
-            _ => true,
+    /// The scores of the ranked set the grid shows, by photo, as `detector.show` and `status` give them: `None` when
+    /// the view is no ranking, or the job that scored it is no longer held (discarded, replaced by a later apply, made
+    /// in another library or under another model).
+    pub fn detector_shown_scores(&mut self) -> Option<Arc<HashMap<PhotoId, f64>>> {
+        if !self.ranked_list_shown() {
+            return None;
         }
+        let job = self.filter.ranked_by?;
+        let held = self.ml.detect.apply_slot.as_ref().filter(|h| h.job == job && Arc::ptr_eq(&h.library, &self.library_identity))?;
+        let (tag, scores) = (held.tag.clone(), Arc::clone(&held.scores));
+        (self.detect_active_tag().as_deref() == Some(tag.as_str())).then_some(scores)
     }
 
     /// `detector.commit` ("Save as Collection"): the one command that writes the catalog.
