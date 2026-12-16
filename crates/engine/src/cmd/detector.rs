@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Detector: Remove",
             [],
             None,
-            "{name} → {removed: [{file, trashedTo}]}: moves the detector file, this library's label file and its backup to `trash/` folders beside them (nothing is deleted; restore by renaming a file back without its suffix)",
+            "{name} → {removed: [{file, trashedTo}]}: moves the detector file, this library's label file and its backup to `trash/` folders beside them (nothing is deleted; restore by renaming a file back without its suffix, before any `detector.emptyTrash`)",
             super::always,
             |s, p| s.detector_remove(p)
         ),
@@ -87,6 +87,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{name, to} → {renamed: {from, to}}: renames a detector and this library's labels (the old files go to the trash); refuses a name another detector has. Tiered keywords already written keep the old name",
             super::always,
             |s, p| s.detector_rename(p)
+        ),
+        cmd!(
+            query "detector.emptyTrash",
+            "Detector: Empty Trash",
+            [],
+            None,
+            "{confirm: true} → {deleted, failed: [{file, message}], kept, truncated, note}: permanently deletes the detector files and labels that `detector.remove` and `detector.rename` moved to `trash/`, in the models folder and in this library's `detector-labels/`. The models folder is shared by every library, so its trash can hold detectors removed from other libraries; other libraries' label trash is not touched. Only files named as trashed detector files are deleted (others are counted `kept`); no link is followed",
+            super::always,
+            |s, p| s.detector_empty_trash(p)
         ),
         cmd!(
             query "detector.status",

@@ -2727,6 +2727,10 @@ impl Session {
         Err(bad("detector.rename", "user-trained detectors are not available in the web build"))
     }
 
+    pub(crate) fn detector_empty_trash(&mut self, _p: &Value) -> crate::Result<Value> {
+        Err(bad("detector.emptyTrash", "user-trained detectors are not available in the web build"))
+    }
+
     pub(crate) fn detector_status(&mut self, _p: &Value) -> crate::Result<Value> {
         Ok(json!({"refused": false, "job": null, "available": false, "reason": "user-trained detectors are not available in the web build"}))
     }

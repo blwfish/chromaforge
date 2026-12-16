@@ -1,6 +1,7 @@
-//! `detector.list`, `detector.info`, `detector.remove` and `detector.rename`: the saved detectors in the models folder
-//! and this library's label files. None of them loads a model: tags come from the cached manifests, so they work with no
-//! CLIP model installed (spec criterion 17b). Nothing here deletes: `remove` and `rename` move files to a `trash/` folder.
+//! `detector.list`, `detector.info`, `detector.remove`, `detector.rename` and `detector.emptyTrash`: the saved detectors
+//! in the models folder and this library's label files. None of them loads a model: tags come from the cached manifests, so they work with no
+//! CLIP model installed (spec criterion 17b). `remove` and `rename` only move
+//! files to a `trash/` folder; `emptyTrash`, run on request with `confirm: true`, is the one thing that deletes them.
 
 use super::*;
 use files::{DetectorFile, FileError};
@@ -113,7 +114,49 @@ impl Session {
     }
 
     fn detect_stamp(&self) -> String {
-        chrono::Utc::now().format("%Y%m%dT%H%M%S%3f").to_string()
+        files::trash_stamp(chrono::Utc::now())
+    }
+
+    /// `detector.emptyTrash {confirm: true}`: permanently deletes what `remove` and `rename` moved to the trash of the
+    /// models folder and of this library's labels. Other libraries' label trash is theirs.
+    pub(crate) fn detector_empty_trash(&mut self, p: &Value) -> crate::Result<Value> {
+        finish(self.detector_empty_trash_inner(p))
+    }
+
+    fn detector_empty_trash_inner(&mut self, p: &Value) -> Result<Value, Out> {
+        const C: &str = "detector.emptyTrash";
+        let m = params(p, C, &["confirm"])?;
+        if m.get("confirm").and_then(Value::as_bool) != Some(true) {
+            return Err(bad(C, "permanently deletes the removed detectors and labels in the trash folders: pass confirm: true to go ahead").into());
+        }
+        self.drain_detect();
+        let models = self.detect_models_dir()?;
+        let unsafe_folder = |why: String| refuse(DetectorFault::BadFile, why);
+        // both folders are checked before either is touched
+        let mut folders = Vec::new();
+        if let Some(t) = files::trash_folder(&models).map_err(unsafe_folder)? {
+            folders.push((t, files::TrashOf::Detectors));
+        }
+        if let Some(lib) = self.detect_library_dir() {
+            let labels = lib.join(files::LABELS_DIR);
+            if std::fs::symlink_metadata(&labels).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(unsafe_folder(format!("{} is a link; nothing was deleted", labels.display())));
+            }
+            if let Some(t) = files::trash_folder(&labels).map_err(unsafe_folder)? {
+                folders.push((t, files::TrashOf::Labels));
+            }
+        }
+        let mut out = files::Emptied::default();
+        for (folder, of) in folders {
+            files::empty_trash_folder(&folder, of, self.ml.detect.limits.max_trash_entries, &mut out);
+        }
+        Ok(json!({
+            "deleted": out.deleted,
+            "failed": out.failed.iter().map(|(f, why)| json!({"file": f.display().to_string(), "message": why})).collect::<Vec<_>>(),
+            "kept": out.kept,
+            "truncated": out.truncated,
+            "note": "the models folder is shared by every library, so its trash may have held detectors removed from other libraries; the label trash of other libraries was not touched",
+        }))
     }
 
     /// `detector.remove {name}`: the detector file, this library's label file and its backup go to the trash folders.

@@ -1,4 +1,4 @@
-//! User-trained detectors in the session (phase 1): eleven `detector.*` commands over named
+//! User-trained detectors in the session (phase 1): twelve `detector.*` commands over named
 //! linear heads on the shared CLIP index.
 //!
 //! - A detector is trained on labelled photos whose embeddings the index already holds (`ml.index` puts them there; a
@@ -71,11 +71,19 @@ pub(crate) struct Limits {
     pub wait_ms: u64,
     pub fit: det::Limits,
     pub jobs_kept: usize,
+    pub max_trash_entries: usize,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { max_scope: MAX_SCOPE, max_keyword_photos: MAX_KEYWORD_PHOTOS, wait_ms: WAIT_MS, fit: det::Limits::default(), jobs_kept: JOBS_KEPT }
+        Limits {
+            max_scope: MAX_SCOPE,
+            max_keyword_photos: MAX_KEYWORD_PHOTOS,
+            wait_ms: WAIT_MS,
+            fit: det::Limits::default(),
+            jobs_kept: JOBS_KEPT,
+            max_trash_entries: files::MAX_TRASH_ENTRIES,
+        }
     }
 }
 

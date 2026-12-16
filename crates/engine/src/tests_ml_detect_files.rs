@@ -634,3 +634,61 @@ fn a_failure_part_way_puts_the_moved_files_back() {
     assert_eq!(std::fs::read(&f.det).unwrap(), b"D1", "the first file was put back");
     assert_eq!(std::fs::read(&f.lab).unwrap(), b"L1");
 }
+
+#[test]
+fn what_is_trashed_is_what_emptying_recognises() {
+    let names = ["Smoke", "Wheels up!", "é", "a-b c", &"x".repeat(64)];
+    let stamp = trash_stamp(chrono::DateTime::from_timestamp(1_800_000_000, 7_000_000).unwrap());
+    assert_eq!(stamp, "20270115T080000007");
+    for name in names {
+        let detector = format!("{DETECTOR_PREFIX}{}.json", file_stem(name));
+        let label = format!("{}.json", file_stem(name));
+        for n in [0, 1, 10, 9_999] {
+            assert!(TrashOf::Detectors.holds(&trash_name(&detector, &stamp, n)), "{name} {n}");
+            assert!(TrashOf::Labels.holds(&trash_name(&label, &stamp, n)), "{name} {n}");
+            assert!(TrashOf::Labels.holds(&trash_name(&format!("{label}{PREV_SUFFIX}"), &stamp, n)), "{name} {n}");
+            // the models folder knows detector files only; the other way round cannot be told apart, because a detector
+            // called "detector …" has a label file whose name starts with `detector-`
+            assert!(!TrashOf::Detectors.holds(&trash_name(&label, &stamp, n)), "{name} {n}");
+        }
+    }
+    // the move itself writes names the reader accepts
+    let f = Fixture::new("recognise");
+    write_pair(&f.pair(b"D1", b"L1", false), no_injection()).unwrap();
+    write_pair(&f.pair(b"D2", b"L2", true), no_injection()).unwrap();
+    let moved = move_to_trash(&[f.det.clone(), f.lab.clone(), prev_path(&f.lab)], &trash_stamp(chrono::Utc::now())).unwrap();
+    let name = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(TrashOf::Detectors.holds(&name(&moved[0].1)));
+    assert!(TrashOf::Labels.holds(&name(&moved[1].1)) && TrashOf::Labels.holds(&name(&moved[2].1)));
+}
+
+#[test]
+fn near_miss_names_are_not_taken_for_trashed_files() {
+    let det = format!("{DETECTOR_PREFIX}smoke-04d588cb.json");
+    let ok = format!("{det}.20261216T101010000-0");
+    assert!(TrashOf::Detectors.holds(&ok));
+    for name in [
+        det.clone(),
+        format!("{det}.20261216T101010000"),
+        format!("{det}.20261216T101010000-"),
+        format!("{det}.20261216T101010000-10000"),
+        format!("{det}.20261216T101010000-01"),
+        format!("{det}.20261216T101010000--1"),
+        format!("{det}.20261216T10101000-0"),
+        format!("{det}.20261216T1010100000-0"),
+        format!("{det}.20261216-101010000-0"),
+        format!("{det}.2026121xT101010000-0"),
+        format!("{det}.20261216T101010000-0.bak"),
+        format!("{DETECTOR_PREFIX}smoke.json.20261216T101010000-0"),
+        format!("{DETECTOR_PREFIX}-04d588cb.json.20261216T101010000-0"),
+        format!("{DETECTOR_PREFIX}smoke-04d588c.json.20261216T101010000-0"),
+        format!("{DETECTOR_PREFIX}smoke-04D588CB.json.20261216T101010000-0"),
+        format!("{DETECTOR_PREFIX}smoke-04d588cb.txt.20261216T101010000-0"),
+        ".20261216T101010000-0".to_string(),
+        "é.20261216T101010000-0".to_string(),
+        String::new(),
+    ] {
+        assert!(!TrashOf::Detectors.holds(&name), "{name:?}");
+    }
+    assert!(!TrashOf::Labels.holds("smoke-04d588cb.json.prev.prev.20261216T101010000-0"));
+}

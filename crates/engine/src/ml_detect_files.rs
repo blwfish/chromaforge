@@ -455,13 +455,129 @@ pub(crate) fn write_pair(pair: &Pair, inject: Inject) -> Result<(), WriteFail> {
 // ---------------------------------------------------------------------------------------------------------------
 // Trash
 
+// The trash naming lives here only: `trash_target` writes it and `detector.emptyTrash` reads it.
+
+/// Numbers tried after a stamp before a move gives up; a trashed name never carries this one or a higher one.
+const TRASH_NUMBERS: u32 = 10_000;
+/// Entries of one trash folder looked at by one `detector.emptyTrash`.
+pub(crate) const MAX_TRASH_ENTRIES: usize = 100_000;
+
+/// The stamp of one trashing, `YYYYMMDDTHHMMSSmmm`.
+pub(crate) fn trash_stamp(now: chrono::DateTime<chrono::Utc>) -> String {
+    now.format("%Y%m%dT%H%M%S%3f").to_string()
+}
+
+/// The name a file called `original` gets in the trash: `<original>.<stamp>-<n>`.
+fn trash_name(original: &str, stamp: &str, n: u32) -> String {
+    format!("{original}.{stamp}-{n}")
+}
+
+/// The name a trashed file had, when `name` is one [`trash_name`] makes with a [`trash_stamp`].
+fn trash_original(name: &str) -> Option<&str> {
+    let (original, suffix) = name.rsplit_once('.')?;
+    let (stamp, n) = suffix.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let stamped = stamp.len() == 18 && stamp.split_once('T').is_some_and(|(day, time)| day.len() == 8 && digits(day) && digits(time));
+    let numbered = digits(n) && (n == "0" || !n.starts_with('0')) && n.parse::<u32>().is_ok_and(|n| n < TRASH_NUMBERS);
+    (stamped && numbered && !original.is_empty()).then_some(original)
+}
+
+/// Whether `stem` is a [`file_stem`]: `<slug>-<8 lowercase hex>`.
+fn is_file_stem(stem: &str) -> bool {
+    stem.rsplit_once('-').is_some_and(|(slug, hash)| {
+        !slug.is_empty()
+            && slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && hash.len() == 8
+            && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Which files a trash folder was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrashOf {
+    /// The models folder's: detector files.
+    Detectors,
+    /// A library's `detector-labels/`: label files and their backup generation.
+    Labels,
+}
+
+impl TrashOf {
+    /// Whether `name`, met in this trash folder, is a file of ours that was trashed.
+    pub(crate) fn holds(self, name: &str) -> bool {
+        let Some(original) = trash_original(name) else { return false };
+        let stem = match self {
+            TrashOf::Detectors => original.strip_prefix(DETECTOR_PREFIX).and_then(|r| r.strip_suffix(".json")),
+            TrashOf::Labels => original.strip_suffix(PREV_SUFFIX).unwrap_or(original).strip_suffix(".json"),
+        };
+        stem.is_some_and(is_file_stem)
+    }
+}
+
+/// The trash folder of `dir` when there is one. A `trash` that is a link or a file, or that cannot be looked at, is an
+/// error: nothing is deleted through it.
+pub(crate) fn trash_folder(dir: &Path) -> Result<Option<PathBuf>, String> {
+    let trash = dir.join(TRASH_DIR);
+    match std::fs::symlink_metadata(&trash) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be looked at ({e}); nothing was deleted", trash.display())),
+        Ok(m) if m.is_dir() => Ok(Some(trash)),
+        Ok(_) => Err(format!("{} is not a folder of its own (a link or a file); nothing was deleted", trash.display())),
+    }
+}
+
+/// What emptying the trash did.
+#[derive(Debug, Default)]
+pub(crate) struct Emptied {
+    pub deleted: usize,
+    /// Entries left alone: not named as trashed files of ours, or not regular files.
+    pub kept: usize,
+    pub failed: Vec<(PathBuf, String)>,
+    /// A folder held more entries than were looked at.
+    pub truncated: bool,
+}
+
+/// Permanently deletes the trashed files of `folder` (a [`trash_folder`]): the regular files directly inside it that
+/// [`TrashOf::holds`], out of the first `max_entries`. No link is followed. Adds to `out`.
+pub(crate) fn empty_trash_folder(folder: &Path, of: TrashOf, max_entries: usize, out: &mut Emptied) {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            out.failed.push((folder.to_path_buf(), e.to_string()));
+            return;
+        }
+    };
+    // listed first, then deleted: a folder changed under its own listing can skip entries on some volumes
+    let mut ours: Vec<PathBuf> = Vec::new();
+    for (seen, entry) in entries.enumerate() {
+        if seen >= max_entries {
+            out.truncated = true;
+            break;
+        }
+        // (`file_type` is the entry's own: a link is not the file it points to)
+        match entry.and_then(|e| e.file_type().map(|t| (e, t))) {
+            Ok((e, t)) if t.is_file() && e.file_name().to_str().is_some_and(|n| of.holds(n)) => ours.push(e.path()),
+            Ok(_) => out.kept += 1,
+            Err(e) => out.failed.push((folder.to_path_buf(), e.to_string())),
+        }
+    }
+    for path in ours {
+        match std::fs::remove_file(&path) {
+            Ok(()) => out.deleted += 1,
+            // (gone already: there is nothing left to delete)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => out.failed.push((path, e.to_string())),
+        }
+    }
+}
+
 /// Where `file` goes in the trash of its own folder: `trash/<name>.<stamp>-<n>`, the first `n` that is free.
 fn trash_target(file: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     let dir = file.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no folder"))?.join(TRASH_DIR);
     let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no file name"))?;
     std::fs::create_dir_all(&dir)?;
-    for n in 0..10_000u32 {
-        let target = dir.join(format!("{name}.{stamp}-{n}"));
+    for n in 0..TRASH_NUMBERS {
+        let target = dir.join(trash_name(name, stamp, n));
         if std::fs::symlink_metadata(&target).is_err() {
             return Ok(target);
         }

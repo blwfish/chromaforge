@@ -297,6 +297,12 @@ fn parameters_are_checked_before_any_side_effect_and_never_make_the_queue() {
         ("detector.rename", json!({"name": "x"})),
         ("detector.discard", json!({"kind": "both"})),
         ("detector.list", json!({"x": 1})),
+        ("detector.emptyTrash", json!(null)),
+        ("detector.emptyTrash", json!({})),
+        ("detector.emptyTrash", json!({"confirm": false})),
+        ("detector.emptyTrash", json!({"confirm": "true"})),
+        ("detector.emptyTrash", json!({"confirm": 1})),
+        ("detector.emptyTrash", json!({"confirm": true, "all": true})),
     ] {
         assert!(fx.s.execute(cmd, &bad).is_err(), "{cmd} {bad} must be a command error");
     }
@@ -1157,7 +1163,7 @@ fn commit_and_show_are_scoped_by_their_flags_in_the_journal() {
     let specs = crate::command_specs();
     let by = |id: &str| specs.iter().find(|c| c.id == id).unwrap();
     assert!(by("detector.commit").journal, "the one command that writes the catalog is journalled");
-    for id in ["fit", "refit", "apply", "show", "list", "info", "remove", "rename", "status", "discard"] {
+    for id in ["fit", "refit", "apply", "show", "list", "info", "remove", "rename", "emptyTrash", "status", "discard"] {
         assert!(!by(&format!("detector.{id}")).journal, "{id}");
     }
 }
@@ -1170,6 +1176,10 @@ fn nothing_is_written_by_read_only_commands_and_the_shared_queue_is_left_alone()
         let mut v = Vec::new();
         for d in [fx.models.clone(), fx.lib.clone(), fx.lib.join("detector-labels")] {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                // (the catalog writes its own log when it likes; its contents are checked by the revision below)
+                if e.file_name().to_string_lossy().starts_with("catalog") {
+                    continue;
+                }
                 if e.path().is_file() {
                     v.push((e.path().display().to_string(), e.metadata().unwrap().len()));
                 }
@@ -1577,4 +1587,210 @@ fn a_fit_that_would_overwrite_an_unreadable_detector_is_refused_at_once_even_wit
     }
     assert_eq!(fx.s.ml.detect.jobs.len(), steps, "no job was started, so no fit was run first");
     assert_eq!(std::fs::read(fx.labels_file("B")).unwrap(), before_labels);
+}
+
+// ----- emptying the trash
+
+/// The names in `dir`, sorted (none when there is no folder).
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+/// Fits and removes `n` detectors, so each trash holds `n` files; returns the two trash folders.
+fn trashed(fx: &mut Fx, pos: &[u64], neg: &[u64], n: usize) -> (PathBuf, PathBuf) {
+    for i in 0..n {
+        assert_eq!(fx.fit(&format!("Gone {i}"), pos, neg)["state"], "done");
+        fx.run("detector.remove", json!({"name": format!("Gone {i}")}));
+    }
+    (fx.models.join("trash"), fx.lib.join("detector-labels").join("trash"))
+}
+
+fn empty(fx: &mut Fx) -> Value {
+    fx.run("detector.emptyTrash", json!({"confirm": true}))
+}
+
+#[test]
+fn emptying_the_trash_needs_confirm_and_deletes_both_folders_but_nothing_live() {
+    let mut fx = Fx::new("trashboth");
+    let (pos, neg) = fx.labelled(12, 10);
+    fx.fit("Stays", &pos, &neg);
+    fx.fit_overwrite("Stays", &pos, &neg); // a `.prev` beside the live labels
+    fx.fit("Goes", &pos, &neg);
+    fx.fit_overwrite("Goes", &pos, &neg); // and one that goes to the trash with its detector
+    fx.run("detector.remove", json!({"name": "Goes"}));
+    fx.fit("Renamed", &pos, &neg);
+    fx.run("detector.rename", json!({"name": "Renamed", "to": "Kept Name"}));
+    let (models_trash, label_trash) = (fx.models.join("trash"), fx.lib.join("detector-labels").join("trash"));
+    let (in_models, in_labels) = (names(&models_trash), names(&label_trash));
+    assert_eq!((in_models.len(), in_labels.len()), (2, 3), "{in_models:?} {in_labels:?}");
+    let live = (names(&fx.models), names(&fx.lib.join("detector-labels")));
+    for bad in [json!(null), json!({}), json!({"confirm": false}), json!({"confirm": "yes"})] {
+        let e = fx.s.execute("detector.emptyTrash", &bad).unwrap_err().to_string();
+        assert!(e.contains("confirm"), "{bad}: {e}");
+    }
+    assert_eq!((names(&models_trash), names(&label_trash)), (in_models, in_labels), "nothing deleted without confirm");
+    let revision = fx.s.catalog.revision;
+    let r = empty(&mut fx);
+    assert_eq!(
+        (r["refused"].clone(), r["deleted"].clone(), r["kept"].clone(), r["truncated"].clone()),
+        (json!(false), json!(5), json!(0), json!(false)),
+        "{r}"
+    );
+    assert_eq!(r["failed"], json!([]));
+    assert!(r["note"].as_str().unwrap().contains("other libraries"), "{r}");
+    assert!(names(&models_trash).is_empty() && names(&label_trash).is_empty());
+    assert_eq!((names(&fx.models), names(&fx.lib.join("detector-labels"))), live, "the live files are as they were");
+    assert_eq!(fx.run("detector.list", json!({}))["detectors"].as_array().unwrap().len(), 2);
+    assert_eq!(fx.s.catalog.revision, revision, "the catalog is not touched");
+    // an empty trash is a success with nothing to do
+    assert_eq!(empty(&mut fx)["deleted"], 0);
+}
+
+#[test]
+fn a_missing_trash_an_unset_models_folder_and_a_library_in_memory() {
+    let mut fx = Fx::new("trashnone");
+    let r = empty(&mut fx);
+    assert_eq!((r["refused"].clone(), r["deleted"].clone(), r["kept"].clone()), (json!(false), json!(0), json!(0)), "{r}");
+    // no CLIP model is needed: a session that never installed one empties a trash it finds
+    let dir = temp_dir("trashbare");
+    let models = dir.join("ml-models");
+    let trash = models.join("trash");
+    std::fs::create_dir_all(&trash).unwrap();
+    let name = format!("{}.20261216T101010000-0", files::detector_path(&models, "Old").file_name().unwrap().to_str().unwrap());
+    std::fs::write(trash.join(&name), b"x").unwrap();
+    let mut s = Session::new(); // a library in memory: there is no label trash to look for
+    s.ml_models_dir = Some(models);
+    let r = s.execute("detector.emptyTrash", &json!({"confirm": true})).unwrap();
+    assert_eq!(r["deleted"], 1, "{r}");
+    s.ml_models_dir = None;
+    let r = s.execute("detector.emptyTrash", &json!({"confirm": true})).unwrap();
+    assert_eq!(refused(&r), "ModelsFolderUnset");
+}
+
+#[test]
+fn only_trashed_detector_files_are_deleted_and_everything_else_is_kept() {
+    let mut fx = Fx::new("trashforeign");
+    let (pos, neg) = fx.labelled(12, 10);
+    let (models_trash, label_trash) = trashed(&mut fx, &pos, &neg, 1);
+    let det = files::detector_path(&fx.models, "Other").file_name().unwrap().to_str().unwrap().to_string();
+    let lab = files::labels_path(&fx.lib, "Other").file_name().unwrap().to_str().unwrap().to_string();
+    let stamp = "20261216T101010000";
+    // files that are not ours, or not trashed names, in each folder
+    let foreign_models =
+        vec!["notes.txt".to_string(), det.clone(), format!("{det}.backup"), format!("photo.jpg.{stamp}-0"), format!("{lab}.{stamp}-0")];
+    let foreign_labels =
+        vec![".DS_Store".to_string(), lab.clone(), format!("{lab}.prev"), format!("notes.json.{stamp}-0"), format!("{det}.{stamp}-x")];
+    for n in &foreign_models {
+        std::fs::write(models_trash.join(n), b"theirs").unwrap();
+    }
+    for n in &foreign_labels {
+        std::fs::write(label_trash.join(n), b"theirs").unwrap();
+    }
+    // a folder with a trashed file's name, holding a file
+    let sub = models_trash.join(format!("{det}.{stamp}-1"));
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join(format!("{det}.{stamp}-2")), b"deeper").unwrap();
+    let mut kept_models = foreign_models.clone();
+    kept_models.push(format!("{det}.{stamp}-1"));
+    let outside = fx.dir.join("outside.json");
+    std::fs::write(&outside, b"precious").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, models_trash.join(format!("{det}.{stamp}-3"))).unwrap();
+        kept_models.push(format!("{det}.{stamp}-3"));
+    }
+    kept_models.sort();
+    let mut kept_labels = foreign_labels.clone();
+    kept_labels.sort();
+    let r = empty(&mut fx);
+    assert_eq!(r["deleted"], 2, "the two files remove trashed: {r}");
+    assert_eq!(r["kept"].as_u64().unwrap() as usize, kept_models.len() + kept_labels.len(), "{r}");
+    assert_eq!(r["failed"], json!([]));
+    assert_eq!(names(&models_trash), kept_models);
+    assert_eq!(names(&label_trash), kept_labels);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"precious", "no link is followed");
+    assert_eq!(std::fs::read(sub.join(format!("{det}.{stamp}-2"))).unwrap(), b"deeper", "nothing below the folder is touched");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_trash_folder_is_refused_before_anything_is_deleted() {
+    for (i, which) in ["models", "labels", "labels folder"].into_iter().enumerate() {
+        let mut fx = Fx::new(&format!("trashlink-{i}"));
+        let (pos, neg) = fx.labelled(12, 10);
+        let (models_trash, label_trash) = trashed(&mut fx, &pos, &neg, 1);
+        let linked = match which {
+            "models" => models_trash.clone(),
+            "labels" => label_trash.clone(),
+            _ => fx.lib.join("detector-labels"),
+        };
+        let elsewhere = fx.dir.join("elsewhere");
+        std::fs::rename(&linked, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        let before = (names(&models_trash), names(&label_trash));
+        let r = empty(&mut fx);
+        assert_eq!(refused(&r), "BadFile", "{which}: {r}");
+        assert!(r["message"].as_str().unwrap().contains("nothing was deleted"), "{r}");
+        assert_eq!((names(&models_trash), names(&label_trash)), before, "{which}: neither folder was emptied");
+        assert_eq!(before.0.len() + before.1.len(), 2);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_delete_that_fails_is_reported_with_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fx = Fx::new("trashfail");
+    let (pos, neg) = fx.labelled(12, 10);
+    let (models_trash, label_trash) = trashed(&mut fx, &pos, &neg, 1);
+    std::fs::set_permissions(&models_trash, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let writable = std::fs::write(models_trash.join("probe"), b"x").is_ok();
+    let r = empty(&mut fx);
+    std::fs::set_permissions(&models_trash, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if writable {
+        lcc_testkit::skip!(System, "the folder can be written despite its mode (running as root?)");
+        return;
+    }
+    assert_eq!((r["refused"].clone(), r["deleted"].clone()), (json!(false), json!(1)), "the other folder is still emptied: {r}");
+    let failed = r["failed"].as_array().unwrap();
+    assert_eq!(failed.len(), 1, "{r}");
+    let left = names(&models_trash);
+    assert_eq!(failed[0]["file"], models_trash.join(&left[0]).display().to_string());
+    assert!(!failed[0]["message"].as_str().unwrap().is_empty());
+    assert!(names(&label_trash).is_empty());
+    assert_eq!(empty(&mut fx)["deleted"], 1, "and it goes once the folder can be written");
+}
+
+#[test]
+fn another_librarys_label_trash_is_left_alone() {
+    let mut fx = Fx::new("trashother");
+    let (pos, neg) = fx.labelled(12, 10);
+    let (models_trash, first_labels) = trashed(&mut fx, &pos, &neg, 1);
+    let held = names(&first_labels);
+    assert_eq!(held.len(), 1);
+    let other = fx.dir.join("lib2");
+    fx.s.open_library(&other, false).unwrap();
+    let r = empty(&mut fx);
+    assert_eq!(r["deleted"], 1, "only the shared models trash: {r}");
+    assert!(names(&models_trash).is_empty());
+    assert_eq!(names(&first_labels), held);
+}
+
+#[test]
+fn a_very_full_trash_is_emptied_in_bounded_passes() {
+    let mut fx = Fx::new("trashmany");
+    let (pos, neg) = fx.labelled(12, 10);
+    let (models_trash, label_trash) = trashed(&mut fx, &pos, &neg, 3);
+    fx.s.ml.detect.limits.max_trash_entries = 3;
+    let r = empty(&mut fx);
+    assert_eq!((r["deleted"].clone(), r["truncated"].clone()), (json!(6), json!(false)), "exactly at the bound: {r}");
+    let _ = trashed(&mut fx, &pos, &neg, 3);
+    fx.s.ml.detect.limits.max_trash_entries = 2;
+    let r = empty(&mut fx);
+    assert_eq!((r["deleted"].clone(), r["truncated"].clone()), (json!(4), json!(true)), "one over: {r}");
+    assert_eq!((names(&models_trash).len(), names(&label_trash).len()), (1, 1));
+    let r = empty(&mut fx);
+    assert_eq!((r["deleted"].clone(), r["truncated"].clone()), (json!(2), json!(false)), "{r}");
 }
