@@ -635,8 +635,8 @@ impl Session {
     // ---- sources (spec 4.4, 4.5)
 }
 
-/// A class's accounting (4.5): `requested = featurised + notIndexed + skippedLocal + skippedDeleted + unknownIds + duplicates
-/// + changedFingerprint`. `notIndexed` is a photo whose label is good and has no vector yet; `changedFingerprint` is a
+/// A class's accounting (4.5): `requested` is the sum of `featurised`, `notIndexed`, `skippedLocal`, `skippedDeleted`,
+/// `unknownIds`, `duplicates` and `changedFingerprint`. `notIndexed` is a photo whose label is good and has no vector yet; `changedFingerprint` is a
 /// saved label (a refit) whose photo is no longer the content it was made on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClassTally {
